@@ -11,7 +11,7 @@ export type ComposerDestination = {
 };
 
 export const currentComposerRoute = () => window.location.pathname + (window.location.search ?? "") + (window.location.hash ?? "");
-const draftSignature = (draft: ComposerDraftSnapshot) => JSON.stringify([draft.text, draft.mentions, draft.attachments]);
+export const draftSignature = (draft: ComposerDraftSnapshot) => JSON.stringify([draft.text, draft.mentions, draft.attachments]);
 
 export function captureDestinationFromComposer(composer: PluginComposerApi): ComposerDestination {
   return {
@@ -31,15 +31,25 @@ export function captureComposerDestination(target: { kind: string; threadId?: st
   return captureDestinationFromComposer(candidates[0]!);
 }
 
-/** Insert through the captured handle; submit only its unchanged, visible draft. */
+/**
+ * Insert through the captured handle, on screen or not (thread drafts persist);
+ * submit only its unchanged, visible draft with the pickers as they were.
+ */
 export async function deliverToComposer(
   destination: ComposerDestination,
   text: string,
   rawText: string,
-  options: { offset?: number | null; track: boolean; autoSend: boolean; isCurrent: () => boolean; canAutoSend?: () => boolean; timeoutMs?: number },
+  options: {
+    offset?: number | null; track: boolean; autoSend: boolean; isCurrent: () => boolean; canAutoSend?: () => boolean; timeoutMs?: number;
+    /** Enter was pressed: send like BB's own voice input does, whatever happened to the draft meanwhile. */
+    force?: boolean;
+  },
 ): Promise<boolean> {
   const { composer, key, selection, route } = destination;
-  const current = () => options.isCurrent() && composer.key === key && JSON.stringify(composer.selection) === selection;
+  const sameSelection = () => JSON.stringify(composer.selection) === selection;
+  // A new-thread draft belongs to the picked project, so a picker change means another draft.
+  // A thread's pickers (model, effort) do not move its draft: insert even after they change.
+  const current = () => options.isCurrent() && composer.key === key && (composer.scope.kind === "thread" || sameSelection());
   if (!current()) return false;
   const before = composer.draft;
   const planned = insertIntoDraftText(before.text, text, options.offset ?? before.text.length);
@@ -64,8 +74,8 @@ export async function deliverToComposer(
     manualImprovement.remember(improvementScope(composer.scope), planned.text, from, from + text.trim().length, rawText);
     manualImprovement.adopt(composer);
   }
-  if (!options.autoSend || initialSignature !== destination.draft) return true;
-  while (current() && options.canAutoSend?.() !== false && currentComposerRoute() === route && draftSignature(composer.draft) === expectedSignature) {
+  if (!options.autoSend || (!options.force && initialSignature !== destination.draft)) return true;
+  while (current() && (options.force || sameSelection()) && options.canAutoSend?.() !== false && currentComposerRoute() === route && draftSignature(composer.draft) === expectedSignature) {
     if (!manualImprovement.getComposers().includes(composer)) return true;
     if (!composer.isSubmitting && !composer.isSubmittingBlocked) {
       await composer.submit();

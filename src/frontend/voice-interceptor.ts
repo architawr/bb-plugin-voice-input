@@ -3,12 +3,11 @@
 // 2. Отображает аккуратную панель записи с живой анимацией звуковой волны в поле ввода.
 // 3. Следует за пользователем при переходах между чатами без бесконечных циклов DOM и просадок FPS.
 
-import { COMPOSER_EDITOR_SELECTOR, getComposerCaretOffset, rememberComposerCaretFromDocument } from "./composer-insert.ts";
-import { globalVoiceSession, type VoiceTarget } from "./global-voice-session.ts";
 import type { PluginComposerApi } from "@get-bb/plugin-sdk/app";
-import { manualImprovement } from "./manual-improvement.ts";
-import { mountActiveSessionKeys } from "./session-keys.ts";
-import { mountSpaceHoldDictation } from "./space-hold.ts";
+import { getComposerCaretOffset, rememberComposerCaretFromDocument } from "./composer-insert.ts";
+import { globalVoiceSession, jobMatches, voiceScopeKey, type TranscriptionJobView, type VoicePlace, type VoiceTarget } from "./global-voice-session.ts";
+import { improvementScope, manualImprovement } from "./manual-improvement.ts";
+import { mountSpaceAndEnterDictation } from "./space-hold.ts";
 import {
   DICTATION_BEHAVIOR_EVENT,
   dictationBehaviorFromSettings,
@@ -118,7 +117,10 @@ export function findNativeSendButton(target: EventTarget | null): HTMLElement | 
   if (!element || typeof element.closest !== "function") return null;
 
   const button = element.closest("button");
-  if (!button || button.closest("#bb-voice-active-bar")) return null;
+  if (!button) return null;
+  if (button.closest("#bb-voice-active-bar") || button.closest(".bb-voice-transcribing-bar")) {
+    return null;
+  }
   const inComposer =
     button.closest("[data-promptbox-action-row]") !== null ||
     button.closest("[data-promptbox]") !== null;
@@ -137,16 +139,22 @@ export function findNativeSendButton(target: EventTarget | null): HTMLElement | 
   return isSend ? button : null;
 }
 
-// Сервер принимает заголовок до 500 символов; контекст треда обрезает его до 400.
+const COMPOSER_EDITOR_SELECTOR =
+  '[data-promptbox] .tiptap.ProseMirror, [data-promptbox] textarea, [data-promptbox] [contenteditable="true"]';
 const MAX_THREAD_TITLE_CHARS = 400;
 
 function routeThreadId(): string | undefined {
   if (typeof window === "undefined") return undefined;
-  return /\/threads\/([^/?#]+)/.exec(window.location.pathname)?.[1]
-    ?? /#(thr_[a-z0-9]+)/.exec(window.location.hash ?? "")?.[1];
+  const pathname = window.location.pathname;
+  const match = /\/projects\/[^/]+\/threads\/([^/]+)/.exec(pathname) ?? /\/threads\/([^/]+)/.exec(pathname);
+  if (match) return match[1];
+  if (window.location.hash) {
+    const hashMatch = /#(thr_[a-z0-9]+)/.exec(window.location.hash);
+    if (hashMatch) return hashMatch[1];
+  }
+  return undefined;
 }
 
-/** Композер относится к открытому сейчас треду (или к новому треду вне треда). */
 function composerMatchesRoute(composer: PluginComposerApi): boolean {
   const threadId = routeThreadId();
   return composer.scope.kind === "thread" ? composer.scope.threadId === threadId : !threadId;
@@ -157,8 +165,6 @@ export function resolveCurrentVoiceTarget(root?: HTMLElement | null): VoiceTarge
   const composer = manualImprovement.getComposerForElement(anchor);
   let promptContext: string | undefined;
   try {
-    // Поле ввода ищем только внутри композера цели (или первого композера страницы,
-    // как раньше): посторонние textarea и редакторы на странице не читаем.
     const composerRoot = anchor?.closest?.<HTMLElement>("[data-app-composer], [data-promptbox]") ?? null;
     const scopeRoot = composerRoot?.closest<HTMLElement>("[data-app-composer]") ?? composerRoot
       ?? (typeof document !== "undefined" ? document : null);
@@ -184,12 +190,10 @@ export function resolveCurrentVoiceTarget(root?: HTMLElement | null): VoiceTarge
     const pathname = window.location.pathname;
     const projectThreadMatch = /\/projects\/([^/]+)\/threads\/([^/]+)/.exec(pathname);
     if (composer) {
-      // Цель задаёт сам композер; проект из адреса берём, только если это тот же тред.
       if (composer.scope.kind === "thread" && projectThreadMatch && threadId === projectThreadMatch[2]) {
         projectId = projectThreadMatch[1];
       }
     } else {
-      // Без композера — как раньше: цель по адресу страницы.
       if (projectThreadMatch) {
         projectId = projectThreadMatch[1];
         threadId = projectThreadMatch[2];
@@ -210,8 +214,8 @@ export function resolveCurrentVoiceTarget(root?: HTMLElement | null): VoiceTarge
   }
 
   let threadTitle = "";
-  // Заголовок страницы относится к треду из адреса, а не к композеру другого треда.
-  if (!composer || composerMatchesRoute(composer)) {
+  const isSideComposer = Boolean(root?.closest?.('[data-app-composer-role="secondary"]'));
+  if (!isSideComposer && (!composer || composerMatchesRoute(composer))) {
     try {
       const headerTitle = document.querySelector("header h1, [data-thread-title]")?.textContent?.trim();
       if (headerTitle) {
@@ -228,14 +232,74 @@ export function resolveCurrentVoiceTarget(root?: HTMLElement | null): VoiceTarge
     : { kind: "new-thread", projectId, originPath, threadTitle: "", promptContext };
 }
 
-export function toggleVoiceRecording(root?: HTMLElement | null) {
+/** The composer an element belongs to: the page's own one or a side chat's. */
+export function composerRootOf(element: Element | null | undefined): HTMLElement | null {
+  if (!element || typeof element.closest !== "function") return null;
+  return element.closest<HTMLElement>("[data-app-composer]") ?? element.closest<HTMLElement>("[data-promptbox]");
+}
+
+function isShown(element: HTMLElement): boolean {
+  return element.isConnected && (typeof element.getClientRects !== "function" || element.getClientRects().length > 0);
+}
+
+function visibleComposerRoots(): HTMLElement[] {
+  const roots = Array.from(document.querySelectorAll<HTMLElement>("[data-app-composer]"));
+  return (roots.length ? roots : Array.from(document.querySelectorAll<HTMLElement>("[data-promptbox]"))).filter(isShown);
+}
+
+function primaryComposerRoot(): HTMLElement | null {
+  const primary = document.querySelector<HTMLElement>('[data-app-composer][data-app-composer-role="primary"]');
+  return (primary && isShown(primary) ? primary : null) ?? visibleComposerRoots()[0] ?? null;
+}
+
+/** The composer with focus, else the page's own one. */
+export function activeComposerRoot(): HTMLElement | null {
+  const focused = typeof document !== "undefined" ? composerRootOf(document.activeElement) : null;
+  return (focused && isShown(focused) ? focused : null) ?? primaryComposerRoot();
+}
+
+/** The chat a composer belongs to, as the session's jobs name it. */
+export function currentVoicePlace(root?: HTMLElement | null): VoicePlace {
+  const host = root ?? activeComposerRoot();
+  const composer = host ? manualImprovement.getComposerForElement(host) : null;
+  return composer
+    ? { composerKey: composer.key, scopeKey: improvementScope(composer.scope) }
+    : { composerKey: null, scopeKey: voiceScopeKey(resolveCurrentVoiceTarget(host)) };
+}
+
+/** The microphone if it is on; otherwise whether this chat's recording is still being transcribed. */
+export function sessionStateFor(place: VoicePlace): "idle" | "recording" | "transcribing" {
   const snapshot = globalVoiceSession.getSnapshot();
-  if (snapshot.state === "recording") {
+  if (snapshot.state === "recording") return "recording";
+  return snapshot.jobs.some((job) => jobMatches(job, place)) ? "transcribing" : "idle";
+}
+
+function latestJobFor(place: VoicePlace): TranscriptionJobView | null {
+  const jobs = globalVoiceSession.getSnapshot().jobs;
+  for (let i = jobs.length - 1; i >= 0; i -= 1) {
+    if (jobMatches(jobs[i]!, place)) return jobs[i]!;
+  }
+  return null;
+}
+
+/** Where the current recording was started: its bar lives in this composer. */
+let recordingRoot: HTMLElement | null = null;
+
+/** Start dictation in this composer; a chat still transcribing its previous recording ignores it, as before. */
+export function startVoiceRecordingIn(root: HTMLElement | null): Promise<boolean> {
+  const host = root ?? activeComposerRoot();
+  if (sessionStateFor(currentVoicePlace(host)) !== "idle") return Promise.resolve(false);
+  const composer = host ? manualImprovement.getComposerForElement(host) : null;
+  const target = resolveCurrentVoiceTarget(host);
+  recordingRoot = host;
+  return globalVoiceSession.startRecording(target, composer ?? undefined);
+}
+
+export function toggleVoiceRecording(root?: HTMLElement | null) {
+  if (globalVoiceSession.getSnapshot().state === "recording") {
     void globalVoiceSession.stopAndTranscribe();
-  } else if (snapshot.state === "idle") {
-    const composer = manualImprovement.getComposerForElement(root ?? null);
-    const target = resolveCurrentVoiceTarget(root);
-    void globalVoiceSession.startRecording(target, composer ?? undefined);
+  } else {
+    void startVoiceRecordingIn(root ?? null);
   }
 }
 
@@ -341,13 +405,17 @@ export function mountVoiceInputInterceptor({ signal }: { signal?: AbortSignal } 
     if (event.type === "pointerdown") lastPointerDownAt = now;
 
     const sendButton = findNativeSendButton(event.target);
-    if (sendButton && globalVoiceSession.getSnapshot().state === "transcribing") {
-      event.preventDefault();
-      event.stopPropagation();
-      event.stopImmediatePropagation();
-      if (isLeftoverClick(event, now)) return;
-      globalVoiceSession.requestSendAfterTranscription();
-      return;
+    if (sendButton) {
+      const root = composerRootOf(sendButton);
+      const place = currentVoicePlace(root);
+      if (sessionStateFor(place) === "transcribing") {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        if (isLeftoverClick(event, now)) return;
+        globalVoiceSession.requestSendAfterTranscription(place);
+        return;
+      }
     }
 
     const micButton = findVoiceButton(event.target);
@@ -363,22 +431,27 @@ export function mountVoiceInputInterceptor({ signal }: { signal?: AbortSignal } 
     lastTriggerTime = now;
 
     rememberComposerCaretFromDocument();
-    toggleVoiceRecording(micButton);
+    toggleVoiceRecording(composerRootOf(micButton));
   };
 
   const onKeyDown = (event: KeyboardEvent) => {
-    const micButton = event.target ? findVoiceButton(event.target) : null;
-    if (micButton) {
+    if (event.target && findVoiceButton(event.target)) {
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault();
         event.stopPropagation();
         event.stopImmediatePropagation();
         rememberComposerCaretFromDocument();
-        toggleVoiceRecording(micButton);
+        toggleVoiceRecording(composerRootOf(event.target as Element));
         return;
       }
     }
 
+  };
+
+  // ✕ / Escape: the recording if there is one, otherwise this chat's transcription only.
+  const cancelIn = (root?: HTMLElement | null) => {
+    if (globalVoiceSession.getSnapshot().state === "recording") globalVoiceSession.cancelActiveRecording();
+    else globalVoiceSession.cancelTranscriptions(currentVoicePlace(root));
   };
 
   const hotkeyPlatform = detectHotkeyPlatform();
@@ -388,79 +461,55 @@ export function mountVoiceInputInterceptor({ signal }: { signal?: AbortSignal } 
   let pttState: PttState = createPttState();
   let pttTimer: number | null = null;
 
-  const focusComposer = (root: HTMLElement) => {
-    const composer = manualImprovement.getComposerForElement(root);
-    if (composer && typeof (composer as { focus?: () => void }).focus === "function") {
-      (composer as { focus: () => void }).focus();
-      return;
-    }
-    root.querySelector<HTMLElement>('[contenteditable="true"], textarea')?.focus();
-  };
-
-  // Удержание Пробела монтируется первым: Enter во время удержания обрабатывает оно
-  // (spaceEnterSend), а не общий обработчик Enter во время сессии.
-  const spaceDictation = mountSpaceHoldDictation({
+  const spaceDictation = mountSpaceAndEnterDictation({
     doc: document,
     win: window,
     holdSpaceEnabled: () => currentBehavior.holdSpace,
     holdSpaceAnywhere: () => currentBehavior.holdSpaceAnywhere,
     holdDelayMs: () => currentBehavior.spaceHoldDelayMs,
     spaceEnterSend: () => currentBehavior.spaceEnterSend,
-    canDictateInto: (root, unfocused) => {
-      const composer = manualImprovement.getComposerForElement(root);
-      return Boolean(composer && (!unfocused || composerMatchesRoute(composer)));
-    },
-    getSessionState: () => globalVoiceSession.getSnapshot().state,
+    sendOnEnterDuringTranscription: () => currentBehavior.sendOnEnterDuringTranscription,
+    getSessionState: (root) => sessionStateFor(currentVoicePlace(root)),
     startRecording: async (root) => {
       rememberComposerCaretFromDocument();
-      const composer = manualImprovement.getComposerForElement(root);
-      const target = resolveCurrentVoiceTarget(root);
-      return await globalVoiceSession.startRecording(target, composer ?? undefined);
+      return await startVoiceRecordingIn(root);
     },
     stopRecording: (opts) => globalVoiceSession.stopAndTranscribe(opts),
-    cancelRecording: () => globalVoiceSession.cancelRecording(),
+    requestSendAfterTranscription: (root) => globalVoiceSession.requestSendAfterTranscription(currentVoicePlace(root)),
+    cancelRecording: (root) => cancelIn(root),
     insertSpace: (root) => {
-      try {
-        const composer = manualImprovement.getComposerForElement(root);
-        if (composer) {
-          composer.insert(" ");
-          return;
-        }
-      } catch {}
+      const composer = manualImprovement.getComposerForElement(root);
+      if (composer) {
+        composer.insert(" ");
+        return;
+      }
       try {
         document.execCommand("insertText", false, " ");
       } catch {}
     },
-    focusComposer,
-  });
-  const sessionKeys = mountActiveSessionKeys({
-    doc: document,
-    win: window,
-    sendOnEnterDuringTranscription: () => currentBehavior.sendOnEnterDuringTranscription,
-    isBoundComposer: (root) => manualImprovement.getComposerForElement(root) !== null,
-    isSessionComposer: (root, unfocused) => {
-      const key = globalVoiceSession.getComposerKey();
+    focusComposer: (root) => {
       const composer = manualImprovement.getComposerForElement(root);
-      return key !== null && composer?.key === key && (!unfocused || composerMatchesRoute(composer));
+      if (composer && typeof (composer as { focus?: () => void }).focus === "function") {
+        (composer as { focus: () => void }).focus();
+        return;
+      }
+      root.querySelector<HTMLElement>('[contenteditable="true"], textarea')?.focus();
     },
-    getSessionState: () => globalVoiceSession.getSnapshot().state,
-    stopRecording: (opts) => globalVoiceSession.stopAndTranscribe(opts),
-    requestSendAfterTranscription: () => globalVoiceSession.requestSendAfterTranscription(),
-    cancelRecording: () => globalVoiceSession.cancelRecording(),
-    focusComposer,
   });
+
   // Пока клавишу держат, человек сам решает, когда закончить: тишина не в счёт.
   globalVoiceSession.setAutoStopSuppressor(() => pttState.mode === "holding" || spaceDictation.isHolding());
 
   const applyPttAction = (action: "start" | "stop" | "cancel" | "none") => {
     if (action === "cancel") {
-      if (globalVoiceSession.getSnapshot().state === "recording") globalVoiceSession.cancelRecording();
+      if (globalVoiceSession.getSnapshot().state === "recording") globalVoiceSession.cancelActiveRecording();
       return;
     }
     if (action === "start") {
       const snapshot = globalVoiceSession.getSnapshot();
       if (snapshot.state === "idle") {
-        void startRecordingFromFocus();
+        rememberComposerCaretFromDocument();
+        void startVoiceRecordingIn(activeComposerRoot());
       }
     } else if (action === "stop") {
       const snapshot = globalVoiceSession.getSnapshot();
@@ -625,7 +674,7 @@ export function mountVoiceInputInterceptor({ signal }: { signal?: AbortSignal } 
       setTimeout(() => {
         isCanceling = false;
       }, 800);
-      globalVoiceSession.cancelRecording();
+      cancelIn(barRoot);
     };
     cancelBtn.addEventListener("pointerdown", handleCancel, { capture: true });
     cancelBtn.addEventListener("click", handleCancel, { capture: true });
@@ -651,7 +700,7 @@ export function mountVoiceInputInterceptor({ signal }: { signal?: AbortSignal } 
     spinnerElement = document.createElement("span");
     spinnerElement.id = "bb-voice-spinner";
     spinnerElement.innerHTML = SPINNER_SVG;
-    spinnerElement.style.cssText = `display:none;align-items:center;justify-content:center;flex-shrink:0;color:var(--muted-foreground,#71717a);`;
+    spinnerElement.style.cssText = `display:none;align-items:center;justify-content:center;flex-shrink:0;color:#ef4444;`;
     center.appendChild(spinnerElement);
 
     timerElement = document.createElement("span");
@@ -698,18 +747,15 @@ export function mountVoiceInputInterceptor({ signal }: { signal?: AbortSignal } 
       e.stopImmediatePropagation();
       const now = Date.now();
       if (isLeftoverClick(e, now)) return;
-      const state = globalVoiceSession.getSnapshot().state;
-      if (state === "recording") {
+      if (globalVoiceSession.getSnapshot().state === "recording") {
         if (now - lastStopClickAt < 400) return;
         lastStopClickAt = now;
         void globalVoiceSession.stopAndTranscribe();
         return;
       }
-      if (state === "transcribing") {
-        if (now - lastSendClickAt < 400) return;
-        lastSendClickAt = now;
-        globalVoiceSession.requestSendAfterTranscription();
-      }
+      if (now - lastSendClickAt < 400) return;
+      lastSendClickAt = now;
+      globalVoiceSession.requestSendAfterTranscription(currentVoicePlace(barRoot));
     };
     confirmBtn.addEventListener("pointerdown", handleConfirm, { capture: true });
     confirmBtn.addEventListener("click", handleConfirm, { capture: true });
@@ -732,8 +778,145 @@ export function mountVoiceInputInterceptor({ signal }: { signal?: AbortSignal } 
     }
   };
 
+  // The composer the bar sits in: the one recording, else one whose recording is being transcribed.
+  let barRoot: HTMLElement | null = null;
+  const barHost = (): { root: HTMLElement | null; job: TranscriptionJobView | null } | null => {
+    const snapshot = globalVoiceSession.getSnapshot();
+    if (snapshot.state === "recording") {
+      const root = recordingRoot && isShown(recordingRoot) ? recordingRoot : activeComposerRoot();
+      return { root, job: null };
+    }
+    if (!snapshot.jobs.length) return null;
+    for (const root of [activeComposerRoot(), ...visibleComposerRoots()]) {
+      const job = root ? latestJobFor(currentVoicePlace(root)) : null;
+      if (job) return { root, job };
+    }
+    return null;
+  };
+
+  const scoped = (root: HTMLElement | null, selector: string): HTMLElement | null =>
+    root ? (root.matches(selector) ? root : root.querySelector<HTMLElement>(selector)) : document.querySelector<HTMLElement>(selector);
+
+  const barContainer = (root: HTMLElement | null) => {
+    const promptBox = scoped(root, "[data-promptbox]");
+    const promptBoxMain = scoped(root, "[data-promptbox-main]");
+    const actionRow = scoped(root, "[data-promptbox-action-row]");
+    // Компактный режим (мобильный экран или свёрнутое поле): панель перекрывает всё поле,
+    // иначе внутри actionRow она сожмётся в узкую полоску. В развёрнутом — ложится в actionRow.
+    const isCompact = Boolean(
+      promptBox?.hasAttribute("data-promptbox-compact") ||
+      scoped(root, "[data-promptbox-compact]") !== null ||
+      (actionRow && (
+        actionRow.classList.contains("gap-0") ||
+        actionRow.classList.contains("right-2") ||
+        (actionRow.parentElement && window.getComputedStyle(actionRow).position === "absolute")
+      ))
+    );
+    const target = isCompact
+      ? (promptBoxMain || promptBox || actionRow)
+      : (actionRow || promptBoxMain || promptBox);
+    return { target, isCompact, actionRow };
+  };
+
+  // Other composers on screen (the page's own and a side chat) waiting for their own transcription.
+  const extraBars = new Map<HTMLElement, HTMLElement>();
+  const syncExtraBars = (mainRoot: HTMLElement | null) => {
+    const wanted = new Map<HTMLElement, TranscriptionJobView>();
+    if (globalVoiceSession.getSnapshot().jobs.length) {
+      for (const root of visibleComposerRoots()) {
+        if (root === mainRoot) continue;
+        const job = latestJobFor(currentVoicePlace(root));
+        if (job) wanted.set(root, job);
+      }
+    }
+    for (const [root, element] of extraBars) {
+      if (!wanted.has(root)) {
+        element.remove();
+        extraBars.delete(root);
+      }
+    }
+    for (const [root, job] of wanted) {
+      let element = extraBars.get(root);
+      if (!element) {
+        element = document.createElement("div");
+        element.className = "bb-voice-transcribing-bar";
+        element.setAttribute("data-bb-ru-skip", "");
+        const cancel = document.createElement("button");
+        cancel.type = "button";
+        cancel.innerHTML = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>`;
+        cancel.style.cssText = `display:flex;width:34px;height:34px;min-width:34px;align-items:center;justify-content:center;border-radius:9999px;border:none;background:transparent;cursor:pointer;color:var(--muted-foreground,#71717a);flex-shrink:0;`;
+        const stop = (event: Event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          event.stopImmediatePropagation();
+        };
+        cancel.addEventListener("pointerdown", stop, { capture: true });
+        cancel.addEventListener("click", (event) => {
+          stop(event);
+          globalVoiceSession.cancelTranscriptions(currentVoicePlace(root));
+        }, { capture: true });
+        const spinner = document.createElement("span");
+        spinner.innerHTML = SPINNER_SVG;
+        spinner.style.cssText = `display:flex;align-items:center;justify-content:center;flex-shrink:0;color:var(--muted-foreground,#71717a);`;
+        const label = document.createElement("span");
+        label.style.cssText = `flex:1;min-width:0;font-family:var(--font-sans,inherit);font-size:13px;font-weight:500;color:var(--foreground,#27272a);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;`;
+        const sendBtn = document.createElement("button");
+        sendBtn.type = "button";
+        sendBtn.innerHTML = SEND_SVG;
+        sendBtn.style.cssText = `display:flex;width:34px;height:34px;min-width:34px;min-height:34px;align-items:center;justify-content:center;border-radius:9999px;border:none;background:var(--primary,#18181b);color:var(--primary-foreground,#ffffff);cursor:pointer;flex-shrink:0;box-shadow:0 1px 3px rgba(0,0,0,0.2);touch-action:manipulation;-webkit-tap-highlight-color:transparent;user-select:none;`;
+        const handleExtraSend = (event: Event) => {
+          stop(event);
+          if (isLeftoverClick(event)) return;
+          globalVoiceSession.requestSendAfterTranscription(currentVoicePlace(root));
+        };
+        sendBtn.addEventListener("pointerdown", handleExtraSend, { capture: true });
+        sendBtn.addEventListener("click", handleExtraSend, { capture: true });
+        element.append(cancel, spinner, label, sendBtn);
+        element.style.cssText = `position:absolute;top:0;left:0;right:0;bottom:0;z-index:1000;background:var(--card,#ffffff);color:var(--card-foreground,#09090b);border-radius:inherit;display:flex;align-items:center;justify-content:space-between;padding:0 12px;gap:10px;box-shadow:inset 0 0 0 1px rgba(239,68,68,0.45);`;
+        extraBars.set(root, element);
+      }
+      const text = job.sendPending ? words().voice.transcribingAndSending : words().voice.transcribing;
+      const spinner = element.children[1] as HTMLElement;
+      spinner.style.color = job.sendPending ? "#10b981" : "var(--muted-foreground,#71717a)";
+      element.style.boxShadow = job.sendPending
+        ? "inset 0 0 0 1px rgba(16,185,129,0.45)"
+        : "inset 0 0 0 1px var(--border,rgba(113,113,122,0.35))";
+      const label = element.children[2] as HTMLElement;
+      if (label.textContent !== text) label.textContent = text;
+      const cancel = element.firstElementChild as HTMLElement;
+      cancel.title = words().voice.cancelRecording;
+      cancel.setAttribute("aria-label", words().voice.cancelRecording);
+      const sendBtn = element.children[3] as HTMLButtonElement;
+      if (job.sendPending) {
+        sendBtn.disabled = true;
+        sendBtn.style.background = "#10b981";
+        sendBtn.style.color = "#ffffff";
+        sendBtn.style.opacity = "0.9";
+        sendBtn.style.cursor = "default";
+        sendBtn.innerHTML = CHECK_SVG;
+        sendBtn.setAttribute("aria-pressed", "true");
+        sendBtn.setAttribute("data-voice-send-btn", "queued");
+        sendBtn.title = words().voice.transcribingAndSending;
+        sendBtn.setAttribute("aria-label", words().voice.transcribingAndSending);
+      } else {
+        sendBtn.disabled = false;
+        sendBtn.style.background = "var(--primary,#18181b)";
+        sendBtn.style.color = "var(--primary-foreground,#ffffff)";
+        sendBtn.style.opacity = "1";
+        sendBtn.style.cursor = "pointer";
+        sendBtn.innerHTML = SEND_SVG;
+        sendBtn.setAttribute("aria-pressed", "false");
+        sendBtn.setAttribute("data-voice-send-btn", "ready");
+        sendBtn.title = words().voice.sendAfterTranscription;
+        sendBtn.setAttribute("aria-label", words().voice.sendAfterTranscription);
+      }
+      const { target } = barContainer(root);
+      if (target && element.parentElement !== target) target.appendChild(element);
+    }
+  };
+
   const updatePromptBoxObserver = () => {
-    const currentPromptBox = document.querySelector<HTMLElement>("[data-promptbox]");
+    const currentPromptBox = scoped(barRoot, "[data-promptbox]");
     if (currentPromptBox === observedPromptBox) return;
 
     if (promptBoxObserver) {
@@ -757,7 +940,10 @@ export function mountVoiceInputInterceptor({ signal }: { signal?: AbortSignal } 
   // Проверка и синхронизация позиции бара без вызова бесконечных циклов и reflow
   const syncBarPosition = () => {
     const snapshot = globalVoiceSession.getSnapshot();
-    if (snapshot.state === "idle") {
+    const host = barHost();
+    barRoot = host?.root ?? null;
+    syncExtraBars(host ? barRoot : null);
+    if (!host) {
       if (barElement) {
         barElement.remove();
         barElement = null;
@@ -777,8 +963,7 @@ export function mountVoiceInputInterceptor({ signal }: { signal?: AbortSignal } 
         promptBoxObserver = null;
         observedPromptBox = null;
       }
-      const actionRow = document.querySelector<HTMLElement>("[data-promptbox-action-row]");
-      if (actionRow) {
+      for (const actionRow of Array.from(document.querySelectorAll<HTMLElement>("[data-promptbox-action-row]"))) {
         actionRow.style.removeProperty("left");
         actionRow.style.removeProperty("right");
         actionRow.style.removeProperty("width");
@@ -809,36 +994,17 @@ export function mountVoiceInputInterceptor({ signal }: { signal?: AbortSignal } 
       startCanvasWaveform();
     }
 
-    const promptBox = document.querySelector<HTMLElement>("[data-promptbox]");
-    const promptBoxMain = document.querySelector<HTMLElement>("[data-promptbox-main]");
-    const actionRow = document.querySelector<HTMLElement>("[data-promptbox-action-row]");
-
-    // Проверяем, находится ли поле ввода в компактном режиме (мобильный экран или свёрнутое состояние):
-    const isCompact = Boolean(
-      promptBox?.hasAttribute("data-promptbox-compact") ||
-      document.querySelector("[data-promptbox-compact]") !== null ||
-      (actionRow && (
-        actionRow.classList.contains("gap-0") ||
-        actionRow.classList.contains("right-2") ||
-        (actionRow.parentElement && window.getComputedStyle(actionRow).position === "absolute")
-      ))
-    );
-
-    // В компактном режиме barElement ОБЯЗАН перекрывать весь PromptBox (48px плашку целиком),
-    // иначе внутри actionRow он сожмется в узкую полоску 32px справа с одной только кнопкой отмены!
-    // В развернутом режиме (десктоп / фокус) он аккуратно ложится в actionRow внизу.
-    const targetContainer = isCompact
-      ? (promptBoxMain || promptBox || actionRow)
-      : (actionRow || promptBoxMain || promptBox);
+    const { target: targetContainer, isCompact, actionRow } = barContainer(barRoot);
 
     const currentPath = window.location.pathname + window.location.hash;
-    const isCurrentThread =
+    // The bar sits in the recording's own composer, or the recording's chat is on screen.
+    const isCurrentThread = host.job !== null || (recordingRoot !== null && barRoot === recordingRoot) || (
       snapshot.target?.kind === "thread" && snapshot.target.threadId
         ? currentPath.includes(snapshot.target.threadId)
-        : !currentPath.includes("/threads/") && !currentPath.includes("#thr_");
+        : !currentPath.includes("/threads/") && !currentPath.includes("#thr_"));
     const targetTitle =
       snapshot.target?.threadTitle || (snapshot.target?.kind === "new-thread" ? words().voice.newChat : words().voice.chat);
-    const isTranscribing = snapshot.state === "transcribing";
+    const isTranscribing = host.job !== null;
 
     const cancelBtn = barElement.querySelector<HTMLButtonElement>("#bb-voice-cancel-btn");
     if (cancelBtn) {
@@ -846,8 +1012,8 @@ export function mountVoiceInputInterceptor({ signal }: { signal?: AbortSignal } 
       cancelBtn.setAttribute("aria-label", words().voice.cancelRecording);
     }
 
-    const transcribingLabel = snapshot.sendingPending ? words().voice.transcribingAndSending : words().voice.transcribing;
-    const isSendQueued = snapshot.sendingPending === true;
+    const transcribingLabel = host.job?.sendPending ? words().voice.transcribingAndSending : words().voice.transcribing;
+    const isSendQueued = Boolean(host.job?.sendPending);
 
     // Во время распознавания прячем волну и показываем спиннер рядом со статусом,
     // чтобы справа была полноценная кнопка отправки (особенно важно на мобильных).
@@ -947,22 +1113,8 @@ export function mountVoiceInputInterceptor({ signal }: { signal?: AbortSignal } 
       if (barElement.parentElement !== document.body && floatingTimeoutId === null) {
         floatingTimeoutId = window.setTimeout(() => {
           floatingTimeoutId = null;
-          if (globalVoiceSession.getSnapshot().state === "idle") return;
-          const freshPromptBox = document.querySelector<HTMLElement>("[data-promptbox]");
-          const freshMain = document.querySelector<HTMLElement>("[data-promptbox-main]");
-          const freshActionRow = document.querySelector<HTMLElement>("[data-promptbox-action-row]");
-          const freshCompact = Boolean(
-            freshPromptBox?.hasAttribute("data-promptbox-compact") ||
-            document.querySelector("[data-promptbox-compact]") !== null ||
-            (freshActionRow && (
-              freshActionRow.classList.contains("gap-0") ||
-              freshActionRow.classList.contains("right-2") ||
-              (freshActionRow.parentElement && window.getComputedStyle(freshActionRow).position === "absolute")
-            ))
-          );
-          const freshTarget = freshCompact
-            ? (freshMain || freshPromptBox || freshActionRow)
-            : (freshActionRow || freshMain || freshPromptBox);
+          if (!barElement) return;
+          const { target: freshTarget } = barContainer(barHost()?.root ?? null);
 
           if (freshTarget && barElement) {
             if (barElement.parentElement !== freshTarget) {
@@ -986,7 +1138,7 @@ export function mountVoiceInputInterceptor({ signal }: { signal?: AbortSignal } 
 
     const tick = () => {
       const snapshot = globalVoiceSession.getSnapshot();
-      if (snapshot.state === "idle") {
+      if (!barElement) {
         animationFrameId = null;
         return;
       }
@@ -1046,20 +1198,21 @@ export function mountVoiceInputInterceptor({ signal }: { signal?: AbortSignal } 
 
   let lastSessionState: string = "idle";
   let lastTargetId: string = "";
-  let lastSendingPending = false;
+  let lastJobs = globalVoiceSession.getSnapshot().jobs;
 
   const onSessionChange = () => {
     const snapshot = globalVoiceSession.getSnapshot();
     const targetId = `${snapshot.target?.kind}:${snapshot.target?.threadId ?? ""}:${snapshot.target?.threadTitle ?? ""}`;
-    const sendingPending = snapshot.sendingPending === true;
 
-    // Запускаем пересчёт DOM только при смене статуса сессии или целевого чата
-    if (snapshot.state !== lastSessionState || targetId !== lastTargetId || sendingPending !== lastSendingPending) {
+    // Запускаем пересчёт DOM только при смене записи, её чата или списка распознаваний
+    if (snapshot.state !== lastSessionState || targetId !== lastTargetId || snapshot.jobs !== lastJobs) {
+      const recorderChanged = snapshot.state !== lastSessionState;
       lastSessionState = snapshot.state;
       lastTargetId = targetId;
-      lastSendingPending = sendingPending;
+      lastJobs = snapshot.jobs;
+      if (snapshot.state === "idle" && recorderChanged) recordingRoot = null;
 
-      if (snapshot.state !== "idle") {
+      if (snapshot.state !== "idle" || snapshot.jobs.length > 0) {
         if (syncIntervalId === null) {
           syncIntervalId = window.setInterval(syncBarPosition, 600);
         }
@@ -1068,13 +1221,12 @@ export function mountVoiceInputInterceptor({ signal }: { signal?: AbortSignal } 
           clearInterval(syncIntervalId);
           syncIntervalId = null;
         }
-        if (pttState.mode === "latched") {
+        if (pttState.mode === "latched" && snapshot.state === "idle") {
           pttState = createPttState();
           clearPttTimer();
         }
       }
       syncBarPosition();
-      sessionKeys.notifySessionStateChanged();
       spaceDictation.notifySessionStateChanged();
     }
   };
@@ -1123,7 +1275,6 @@ export function mountVoiceInputInterceptor({ signal }: { signal?: AbortSignal } 
     window.removeEventListener(HOTKEY_EVENT, onHotkeyConfig);
     window.removeEventListener(DICTATION_BEHAVIOR_EVENT, onBehaviorConfig);
     window.removeEventListener("blur", onWindowBlur);
-    sessionKeys.dispose();
     spaceDictation.dispose();
     clearPttTimer();
 
@@ -1154,6 +1305,8 @@ export function mountVoiceInputInterceptor({ signal }: { signal?: AbortSignal } 
       barElement = null;
       cachedCtx = null;
     }
+    for (const element of extraBars.values()) element.remove();
+    extraBars.clear();
     if (resizeObserver) {
       resizeObserver.disconnect();
       resizeObserver = null;

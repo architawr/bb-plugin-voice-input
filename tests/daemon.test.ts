@@ -119,3 +119,30 @@ test("shutdown does not unlink a replacement bound before its reply arrives", as
     await rm(dataDir, { recursive: true, force: true });
   }
 });
+
+test("parallel local transcriptions use separate daemon slots up to the limit, then wait", async () => {
+  const { withDaemonSlot } = await import("../src/daemon.ts");
+  const order: string[] = [];
+  const gates = [0, 1, 2].map(() => { let open!: () => void; const promise = new Promise<void>((resolve) => { open = resolve; }); return { promise, open }; });
+  const runs = gates.map((gate, index) => withDaemonSlot("gigaam", 2, async (slot) => {
+    order.push(`start ${index}@${slot}`);
+    await gate.promise;
+    order.push(`end ${index}@${slot}`);
+    return slot;
+  }));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(order, ["start 0@0", "start 1@1"]);
+  gates[1]!.open();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(order, ["start 0@0", "start 1@1", "end 1@1", "start 2@1"]);
+  gates[0]!.open();
+  gates[2]!.open();
+  assert.deepEqual(await Promise.all(runs), [0, 1, 1]);
+});
+
+test("each daemon slot has its own socket; slot 0 keeps the old path", () => {
+  const paths = hostPaths("/data");
+  assert.equal(paths.socketPath("whisper"), "/data/voiced-whisper.sock");
+  assert.equal(paths.socketPath("whisper", 0), "/data/voiced-whisper.sock");
+  assert.equal(paths.socketPath("whisper", 2), "/data/voiced-whisper-2.sock");
+});

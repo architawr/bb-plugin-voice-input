@@ -10,6 +10,8 @@ export interface DictationBehavior {
   holdSpaceAnywhere: boolean;
   spaceHoldDelayMs: number;
   spaceEnterSend: boolean;
+  /** How many chats can have a transcription running at once (1 = one for the whole window). */
+  maxParallelTranscriptions: number;
 }
 
 export const DEFAULT_DICTATION_BEHAVIOR: DictationBehavior = {
@@ -20,6 +22,7 @@ export const DEFAULT_DICTATION_BEHAVIOR: DictationBehavior = {
   holdSpaceAnywhere: false,
   spaceHoldDelayMs: 300,
   spaceEnterSend: false,
+  maxParallelTranscriptions: 4,
 };
 
 export const DICTATION_BEHAVIOR_STORAGE_KEY = "bb.voice-input.dictation-behavior";
@@ -31,6 +34,10 @@ export function dictationBehaviorFromSettings(settings: Record<string, unknown>)
   const spaceHoldDelayMs = Number.isFinite(rawDelay) && rawDelay >= 150
     ? Math.min(1000, Math.round(rawDelay))
     : 300;
+  const rawParallel = Number(settings.maxParallelTranscriptions);
+  const maxParallelTranscriptions = Number.isFinite(rawParallel) && rawParallel >= 1
+    ? Math.min(8, Math.round(rawParallel))
+    : 4;
   return {
     autoSend: settings.autoSend === true,
     silenceStopSeconds: Number.isFinite(seconds) && seconds > 0 ? Math.min(10, seconds) : 0,
@@ -39,6 +46,7 @@ export function dictationBehaviorFromSettings(settings: Record<string, unknown>)
     holdSpaceAnywhere: settings.holdSpaceAnywhere === true,
     spaceHoldDelayMs,
     spaceEnterSend: settings.spaceEnterSend === true,
+    maxParallelTranscriptions,
   };
 }
 

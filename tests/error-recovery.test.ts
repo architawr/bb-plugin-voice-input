@@ -2,9 +2,8 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { JSDOM } from "jsdom";
 import type { PluginComposerApi } from "@get-bb/plugin-sdk/app";
-import { GlobalVoiceSession, globalVoiceSession } from "../src/frontend/global-voice-session.ts";
+import { GlobalVoiceSession } from "../src/frontend/global-voice-session.ts";
 import { manualImprovement } from "../src/frontend/manual-improvement.ts";
-import { mountVoiceInputInterceptor } from "../src/frontend/voice-interceptor.ts";
 
 class FakeMediaRecorder {
   static isTypeSupported() { return true; }
@@ -22,13 +21,11 @@ class FakeMediaRecorder {
   }
 }
 
-function setupDom(t: TestContext, body = "") {
-  const dom = new JSDOM(`<!doctype html><html lang='en'><body>${body}</body></html>`, {
+function setupDom(t: TestContext) {
+  const dom = new JSDOM("<!doctype html><html lang='en'><body></body></html>", {
     url: "https://bb.test/threads/thr_err",
-    pretendToBeVisual: true,
   });
   const win = dom.window as unknown as Window & typeof globalThis;
-  win.HTMLCanvasElement.prototype.getContext = () => null;
   const globals: Record<string, unknown> = {
     window: win,
     document: win.document,
@@ -37,20 +34,12 @@ function setupDom(t: TestContext, body = "") {
         getUserMedia: async () => ({ getTracks: () => [{ stop() {} }] }),
       },
     },
-    Node: win.Node,
-    Element: win.Element,
-    HTMLElement: win.HTMLElement,
-    MutationObserver: win.MutationObserver,
     MediaRecorder: FakeMediaRecorder,
     FileReader: win.FileReader,
     Blob: win.Blob,
     DOMException: win.DOMException,
     CustomEvent: win.CustomEvent,
     StorageEvent: win.StorageEvent,
-    PopStateEvent: win.PopStateEvent,
-    requestAnimationFrame: win.requestAnimationFrame.bind(win),
-    cancelAnimationFrame: win.cancelAnimationFrame.bind(win),
-    fetch: async () => new Response("{}", { headers: { "content-type": "application/json" } }),
   };
   const cleanups: Array<() => void> = [];
   t.after(() => {
@@ -66,7 +55,7 @@ function setupDom(t: TestContext, body = "") {
       else Reflect.deleteProperty(globalThis, key);
     });
   }
-  return { win, doc: win.document, onCleanup: (fn: () => void) => cleanups.push(fn) };
+  return { win, doc: win.document };
 }
 
 function fakeComposer(threadId: string) {
@@ -110,7 +99,7 @@ test("failed transcription preserves audio for retry and download, and retry suc
   await session.stopAndTranscribe({ transcribeFn: transcribe, forceSend: true });
 
   const afterFail = session.getSnapshot();
-  assert.equal(afterFail.state, "idle");
+  assert.equal(afterFail.jobs.length, 0);
   assert.equal(afterFail.failedJobs.length, 1);
   const failed = afterFail.failedJobs[0]!;
   assert.equal(failed.error, "Groq: HTTP 503 Service Unavailable");
@@ -118,6 +107,7 @@ test("failed transcription preserves audio for retry and download, and retry suc
   assert.ok(failed.sizeBytes > 0);
   assert.equal(failed.sendPending, true);
 
+  // Retry succeeds and submits because sendPending was preserved
   const retried = await session.retryFailedTranscription(failed.id, composer);
   assert.equal(retried, true);
   assert.equal(attempts, 2);
@@ -166,43 +156,9 @@ test("downloadFailedTranscription triggers audio file download and keeps item un
   assert.equal(session.downloadFailedTranscription(failed.id), true);
   assert.ok(createdBlob);
   assert.match(clickedDownload, /^voice-\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}\.webm$/);
+  // Still present after download so the user can also retry or dismiss explicitly
   assert.equal(session.getSnapshot().failedJobs.length, 1);
 
   session.dismissFailedTranscription(failed.id);
   assert.equal(session.getSnapshot().failedJobs.length, 0);
-});
-
-test("tapping the Send button on the transcribing bar queues send-after-transcription", (t) => {
-  const { doc, win, onCleanup } = setupDom(
-    t,
-    `<div data-promptbox data-promptbox-compact><div data-promptbox-main></div><div data-promptbox-action-row></div></div>`,
-  );
-  const controller = new win.AbortController();
-  const dispose = mountVoiceInputInterceptor({ signal: controller.signal });
-  const session = globalVoiceSession as unknown as { updateSnapshot(patch: object): void };
-  onCleanup(() => {
-    session.updateSnapshot({ state: "idle", target: null, sendingPending: false, failedJobs: [] });
-    controller.abort();
-    dispose();
-  });
-
-  let requested = false;
-  t.mock.method(globalVoiceSession, "requestSendAfterTranscription", () => {
-    requested = true;
-    session.updateSnapshot({ sendingPending: true });
-    return true;
-  });
-
-  session.updateSnapshot({ state: "transcribing", target: { kind: "thread", threadId: "thr_err" }, sendingPending: false });
-  const sendBtn = doc.querySelector<HTMLButtonElement>('[data-voice-send-btn="ready"]');
-  assert.ok(sendBtn, "Send button should be clickable while transcribing");
-  assert.equal(sendBtn.disabled, false);
-
-  sendBtn.dispatchEvent(new win.Event("pointerdown", { bubbles: true, cancelable: true }));
-  assert.equal(requested, true);
-
-  const queuedBtn = doc.querySelector<HTMLButtonElement>('[data-voice-send-btn="queued"]');
-  assert.ok(queuedBtn, "Send button should transition to queued state");
-  assert.equal(queuedBtn.disabled, true);
-  assert.match(doc.querySelector("#bb-voice-active-bar")?.textContent ?? "", /Transcribing and sending/);
 });

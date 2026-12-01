@@ -82,6 +82,7 @@ test("behavior is read from plugin settings", () => {
       holdSpaceAnywhere: false,
       spaceHoldDelayMs: 250,
       spaceEnterSend: false,
+      maxParallelTranscriptions: 2,
     }),
     {
       autoSend: true,
@@ -91,6 +92,7 @@ test("behavior is read from plugin settings", () => {
       holdSpaceAnywhere: false,
       spaceHoldDelayMs: 250,
       spaceEnterSend: false,
+      maxParallelTranscriptions: 2,
     },
   );
   assert.equal(dictationBehaviorFromSettings({ silenceStopSeconds: 99 }).silenceStopSeconds, 10);
@@ -110,6 +112,7 @@ test("new settings default to off and accept valid patches", () => {
   assert.equal(DEFAULT_SETTINGS.holdSpaceAnywhere, false);
   assert.equal(DEFAULT_SETTINGS.spaceHoldDelayMs, 300);
   assert.equal(DEFAULT_SETTINGS.spaceEnterSend, false);
+  assert.equal(DEFAULT_SETTINGS.maxParallelTranscriptions, 4);
   assert.deepEqual(
     sanitizePatch({
       autoSend: true,

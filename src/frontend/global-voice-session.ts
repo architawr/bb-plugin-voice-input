@@ -19,10 +19,17 @@ import {
   captureDestinationFromComposer,
   currentComposerRoute,
   deliverToComposer,
+  draftSignature,
   type ComposerDestination,
 } from "./composer-delivery.ts";
 import { createSilenceState, readDictationBehavior, silenceStep, type DictationBehavior, type SilenceState } from "./dictation-behavior.ts";
-import { getDictationSettings, isAiPassContextDraftEnabled, isAiPassThreadContextEnabled, manualEditingEnabled } from "./dictation-settings.ts";
+import {
+  getDictationSettings,
+  isAiPassContextDraftEnabled,
+  isAiPassThreadContextEnabled,
+  manualEditingEnabled,
+} from "./dictation-settings.ts";
+import { backgroundSendRequest, backgroundSpawnRequest, type ThreadSendRequest, type ThreadSpawnRequest } from "./background-send.ts";
 
 export type VoiceRecordingState = "idle" | "recording" | "transcribing" | "error";
 
@@ -33,6 +40,21 @@ export interface VoiceTarget {
   originPath?: string;
   threadTitle?: string;
   promptContext?: string;
+}
+
+/**
+ * One recording being transcribed. Recording + transcription is one operation per chat:
+ * a chat starts no new recording until its job ends. Different chats run in parallel.
+ */
+export interface TranscriptionJobView {
+  readonly id: number;
+  /** `thread:<id>` or `new-thread:<projectId>`, the same as improvementScope(). */
+  readonly scopeKey: string;
+  /** The composer handle's key, when one was captured at the start of the recording. */
+  readonly composerKey: string | null;
+  readonly target: VoiceTarget | null;
+  /** Enter was pressed: send the draft once this text is in it. */
+  readonly sendPending: boolean;
 }
 
 export interface FailedTranscriptionView {
@@ -50,26 +72,45 @@ export interface FailedTranscriptionView {
 }
 
 export interface VoiceSessionSnapshot {
+  /** The microphone only: "recording" or "idle". Transcriptions live in `jobs`. */
   state: VoiceRecordingState;
   durationMs: number;
   levels: number[];
   target: VoiceTarget | null;
   error: string | null;
-  sendingPending?: boolean;
+  jobs: readonly TranscriptionJobView[];
   failedJobs: readonly FailedTranscriptionView[];
 }
+
+export type VoicePlace = { composerKey?: string | null; scopeKey: string };
+
+/** `bb.sdk.threads` for a chat whose composer is not on screen. */
+export interface ThreadSender {
+  send(request: ThreadSendRequest): Promise<void>;
+  spawn(request: ThreadSpawnRequest): Promise<void>;
+}
+
+const TRANSCRIBE_TIMEOUT_MS = 10 * 60 * 1000;
 
 export function voiceScopeKey(target: { kind: string; threadId?: string | null; projectId?: string | null } | null | undefined): string {
   if (!target) return "";
   return target.kind === "thread" ? `thread:${target.threadId ?? ""}` : `new-thread:${target.projectId ?? ""}`;
 }
 
-export function failedItemMatches(
-  item: { composerKey: string | null; scopeKey: string },
-  place: { composerKey?: string | null; scopeKey: string },
-): boolean {
-  if (item.composerKey && place.composerKey) return item.composerKey === place.composerKey;
-  return item.scopeKey === place.scopeKey;
+export function jobMatches(job: { composerKey: string | null; scopeKey: string }, place: VoicePlace): boolean {
+  if (job.composerKey && place.composerKey) return job.composerKey === place.composerKey;
+  return job.scopeKey === place.scopeKey;
+}
+
+interface TranscriptionJob {
+  id: number;
+  target: VoiceTarget | null;
+  scopeKey: string;
+  composerKey: string | null;
+  destination: ComposerDestination | null;
+  abort: AbortController;
+  sendPending: boolean;
+  cancelled: boolean;
 }
 
 interface FailedTranscription {
@@ -116,7 +157,6 @@ export type StopAndTranscribeOptions =
       forceSend?: boolean;
     };
 
-// Лимиты схемы transcribeAudio на сервере: id до 200, заголовок до 500 (берём 400, как контекст треда).
 function threadContextFields(target: VoiceTarget | null) {
   return {
     ...(target?.threadId ? { threadId: target.threadId.slice(0, 200) } : {}),
@@ -197,6 +237,7 @@ export class GlobalVoiceSession {
     levels: [0, 0, 0, 0, 0],
     target: null,
     error: null,
+    jobs: [],
     failedJobs: [],
   };
 
@@ -209,11 +250,13 @@ export class GlobalVoiceSession {
   private behavior: DictationBehavior = readDictationBehavior();
   private silence: SilenceState | null = null;
   private autoStopSuppressed: () => boolean = () => false;
-  private finalAbort: AbortController | null = null;
   private composerDestination: ComposerDestination | null = null;
-  private forceSendPending = false;
+  /** The recording generation whose recorder is being stopped right now. */
+  private stoppingGeneration: number | null = null;
+  private jobs: TranscriptionJob[] = [];
   private failedJobs: FailedTranscription[] = [];
-  private nextFailedId = 1;
+  private nextJobId = 1;
+  private threadSender: ThreadSender | null = null;
 
   private audioContext: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
@@ -225,7 +268,6 @@ export class GlobalVoiceSession {
   private wakeLockSentinel: { release: () => Promise<void> } | null = null;
 
   private transcribeFn: TranscribeFunction | null = null;
-  private navigateFn: ((threadId?: string) => void) | null = null;
 
   private listeners = new Set<() => void>();
 
@@ -320,8 +362,8 @@ export class GlobalVoiceSession {
     this.transcribeFn = fn;
   }
 
-  public setNavigateFn(fn: ((threadId?: string) => void) | null) {
-    this.navigateFn = fn;
+  public setThreadSender(fn: ThreadSender | null) {
+    this.threadSender = fn;
   }
 
   public updateTargetTitle(title: string) {
@@ -333,16 +375,23 @@ export class GlobalVoiceSession {
   }
 
   public async startRecording(target: VoiceTarget, composer?: PluginComposerApi): Promise<boolean> {
-    if (this.snapshot.state === "recording" || this.snapshot.state === "transcribing") {
+    if (this.snapshot.state === "recording") {
+      return false;
+    }
+    const destination = composer ? captureDestinationFromComposer(composer) : captureComposerDestination(target);
+    // As before: a chat records again only after its previous recording is transcribed.
+    if (this.jobs.some((job) => jobMatches(job, { composerKey: destination?.key ?? null, scopeKey: voiceScopeKey(target) }))) {
+      return false;
+    }
+    this.behavior = readDictationBehavior();
+    const limit = this.behavior.maxParallelTranscriptions;
+    if (this.jobs.length >= limit) {
+      this.notifyError(words().voice.tooManyTranscriptions(limit));
       return false;
     }
 
     const generation = ++this.recordingGeneration;
-    this.behavior = readDictationBehavior();
-    this.forceSendPending = false;
-    this.composerDestination = composer
-      ? captureDestinationFromComposer(composer)
-      : captureComposerDestination(target);
+    this.composerDestination = destination;
     if (this.composerDestination) manualImprovement.clear(this.composerDestination.key);
     this.recordedChunks = [];
     this.updateSnapshot({
@@ -351,7 +400,6 @@ export class GlobalVoiceSession {
       durationMs: 0,
       levels: [0, 0, 0, 0, 0],
       error: null,
-      sendingPending: false,
     });
 
     try {
@@ -481,24 +529,24 @@ export class GlobalVoiceSession {
     }
   }
 
-  /** Ключ SDK-композера, в который попадёт текст текущей сессии. */
-  public getComposerKey(): string | null {
-    return this.composerDestination?.key ?? null;
-  }
-
-  // Общий механизм «отправить после распознавания»: Enter во время распознавания
-  // взводит этот флаг, а Enter при удержании Пробела передаёт forceSend в stopAndTranscribe.
-  public requestSendAfterTranscription(): boolean {
-    // Без захваченного композера отправить нечего: не обещаем отправку в плашке.
-    if (this.snapshot.state !== "transcribing" || !this.composerDestination) {
-      return false;
-    }
-    this.forceSendPending = true;
-    this.updateSnapshot({ sendingPending: true });
+  /** Enter during transcription: the latest job for this place sends its draft once the text is in. */
+  public requestSendAfterTranscription(place?: VoicePlace): boolean {
+    const job = [...this.jobs].reverse().find((item) => !place || jobMatches(item, place));
+    if (!job) return false;
+    job.sendPending = true;
+    this.publishJobs();
     return true;
   }
 
+  public getJobs = (): readonly TranscriptionJobView[] => this.snapshot.jobs;
+
   public getFailedJobs = (): readonly FailedTranscriptionView[] => this.snapshot.failedJobs;
+
+  private publishJobs() {
+    this.updateSnapshot({
+      jobs: this.jobs.map(({ id, scopeKey, composerKey, target, sendPending }) => ({ id, scopeKey, composerKey, target, sendPending })),
+    });
+  }
 
   private publishFailedJobs() {
     this.updateSnapshot({
@@ -518,53 +566,64 @@ export class GlobalVoiceSession {
     });
   }
 
+  private finishJob(job: TranscriptionJob) {
+    const before = this.jobs.length;
+    this.jobs = this.jobs.filter((item) => item !== job);
+    if (this.jobs.length !== before) this.publishJobs();
+  }
+
   private recordFailedTranscription(
-    target: VoiceTarget | null,
-    destination: ComposerDestination | null,
+    job: TranscriptionJob,
     blob: Blob,
     mimeType: string,
     filename: string,
     durationMs: number,
     error: string,
-    sendPending: boolean,
     passiveAutoSend: boolean,
     customTranscribeFn?: TranscribeFunction,
   ) {
     const item: FailedTranscription = {
-      id: this.nextFailedId++,
-      scopeKey: destination ? voiceScopeKey(destination.composer.scope) : voiceScopeKey(target),
-      composerKey: destination?.key ?? null,
-      target,
-      destination,
+      id: job.id,
+      scopeKey: job.scopeKey,
+      composerKey: job.composerKey,
+      target: job.target,
+      destination: job.destination,
       audioBlob: blob,
       mimeType,
       filename,
       durationMs,
       error,
       createdAt: Date.now(),
-      sendPending,
+      sendPending: job.sendPending,
       passiveAutoSend,
       customTranscribeFn,
     };
     this.failedJobs.push(item);
     this.publishFailedJobs();
 
+    // If the composer banner is currently visible on screen, it renders the recovery UI directly;
+    // otherwise show a toast so the user knows a background chat transcription failed and awaits retry/download.
     const composers = manualImprovement.getComposers();
     const bannerVisible = Boolean(
-      destination &&
-      composers.includes(destination.composer) &&
-      currentComposerRoute() === destination.route,
+      job.destination &&
+      composers.includes(job.destination.composer) &&
+      currentComposerRoute() === job.destination.route,
     );
     if (!bannerVisible) {
-      const chatName = target?.threadTitle || (target?.kind === "new-thread" ? words().voice.newChat : words().voice.chat);
-      this.notifyError(target ? words().voice.failedInChat(chatName, error) : error);
+      const chatName = job.target?.threadTitle || (job.target?.kind === "new-thread" ? words().voice.newChat : words().voice.chat);
+      this.notifyError(job.target ? words().voice.failedInChat(chatName, error) : error);
     }
   }
 
+  private notifyConfirmation(message: string) {
+    if (getDictationSettings().showDictationConfirmation) toast.success(message);
+  }
+
+  private notifyError(message: string) {
+    if (getDictationSettings().showDictationErrors) toast.error(message);
+  }
+
   public async retryFailedTranscription(id: number, composer?: PluginComposerApi): Promise<boolean> {
-    if (this.snapshot.state === "recording" || this.snapshot.state === "transcribing") {
-      return false;
-    }
     const item = this.failedJobs.find((entry) => entry.id === id);
     if (!item) return false;
 
@@ -573,29 +632,41 @@ export class GlobalVoiceSession {
       : (item.destination && manualImprovement.getComposers().includes(item.destination.composer)
           ? item.destination
           : (item.target ? captureComposerDestination(item.target) : null) ?? item.destination);
+    const scopeKey = destination ? voiceScopeKey(destination.composer.scope) : item.scopeKey;
+    const composerKey = destination?.key ?? item.composerKey;
+
+    if (this.jobs.some((job) => jobMatches(job, { composerKey, scopeKey }))) {
+      return false;
+    }
+    this.behavior = readDictationBehavior();
+    const limit = this.behavior.maxParallelTranscriptions;
+    if (this.jobs.length >= limit) {
+      this.notifyError(words().voice.tooManyTranscriptions(limit));
+      return false;
+    }
 
     this.failedJobs = this.failedJobs.filter((entry) => entry.id !== id);
     this.publishFailedJobs();
 
-    const generation = ++this.recordingGeneration;
-    this.composerDestination = destination;
-    this.forceSendPending = item.sendPending;
-    this.updateSnapshot({
-      state: "transcribing",
+    const job: TranscriptionJob = {
+      id: this.nextJobId++,
       target: item.target,
-      error: null,
-      sendingPending: item.sendPending,
-    });
+      scopeKey,
+      composerKey,
+      destination,
+      abort: new AbortController(),
+      sendPending: item.sendPending,
+      cancelled: false,
+    };
+    this.jobs.push(job);
+    this.publishJobs();
 
     await this.runTranscription(
-      generation,
-      item.target,
-      destination,
+      job,
       item.audioBlob,
       item.mimeType,
       item.filename,
       item.durationMs,
-      item.sendPending,
       item.passiveAutoSend,
       item.customTranscribeFn,
     );
@@ -634,28 +705,26 @@ export class GlobalVoiceSession {
   }
 
   private async runTranscription(
-    transcriptionGeneration: number,
-    currentTarget: VoiceTarget | null,
-    destination: ComposerDestination | null,
+    job: TranscriptionJob,
     blob: Blob,
     mimeType: string,
     filename: string,
     durationMs: number,
-    explicitForceSend: boolean,
     passiveAutoSend: boolean,
     customTranscribeFn?: TranscribeFunction,
   ): Promise<void> {
+    const currentTarget = job.target;
+    const destination = job.destination;
     try {
       const audioBase64 = await blobToBase64(blob);
-      if (transcriptionGeneration !== this.recordingGeneration) return;
+      if (job.cancelled) return;
 
-      const controller = new AbortController();
-      this.finalAbort = controller;
+      const controller = job.abort;
       const fn =
         customTranscribeFn ||
         this.transcribeFn ||
         (async (data) => {
-          const timer = setTimeout(() => controller.abort(), 60_000);
+          const timer = setTimeout(() => controller.abort(), TRANSCRIBE_TIMEOUT_MS);
           try {
             const res = await fetch("/api/v1/plugins/voice-input/rpc/transcribeAudio", {
               method: "POST",
@@ -677,15 +746,12 @@ export class GlobalVoiceSession {
         audioBase64,
         mimeType,
         filename,
-        // Черновик нужен только контексту ИИ-редактуры: подсказку распознаванию машина
-        // строит из словаря, а не из этого поля.
         prompt: isAiPassContextDraftEnabled() ? currentTarget?.promptContext ?? null : null,
-        // Поля треда нужны только контексту ИИ-редактуры; без него их не отправляем.
         ...(isAiPassThreadContextEnabled() ? threadContextFields(currentTarget) : {}),
         uiLanguage: frontendLanguage(),
       });
 
-      if (transcriptionGeneration !== this.recordingGeneration) return;
+      if (job.cancelled) return;
 
       const payload: Record<string, unknown> =
         rawResult && typeof rawResult === "object" && "result" in rawResult && (rawResult as any).result && typeof (rawResult as any).result === "object"
@@ -703,42 +769,32 @@ export class GlobalVoiceSession {
             ? String((payload.error as { message: unknown }).message)
             : null;
 
-      const finalForceSend = Boolean(explicitForceSend || this.forceSendPending);
-      this.forceSendPending = false;
-      this.finalAbort = null;
-      this.updateSnapshot({ state: "idle", target: null, sendingPending: false });
-
       if (!isOk || !text) {
         this.recordFailedTranscription(
-          currentTarget,
-          destination,
+          job,
           blob,
           mimeType,
           filename,
           durationMs,
           errorMessage || words().voice.notRecognized,
-          finalForceSend,
           passiveAutoSend,
           customTranscribeFn,
         );
         return;
       }
 
+      const forceSend = job.sendPending;
       await this.deliverTranscript(
         text,
         currentTarget,
         typeof payload.rawText === "string" ? payload.rawText : text,
         destination,
-        finalForceSend || passiveAutoSend,
-        () => transcriptionGeneration === this.recordingGeneration,
-        finalForceSend,
+        forceSend || passiveAutoSend,
+        () => !job.cancelled,
+        forceSend,
       );
     } catch (err) {
-      if (transcriptionGeneration !== this.recordingGeneration) return;
-      const finalForceSend = Boolean(explicitForceSend || this.forceSendPending);
-      this.finalAbort = null;
-      this.forceSendPending = false;
-      this.updateSnapshot({ state: "idle", target: null, sendingPending: false });
+      if (job.cancelled) return;
       const msg =
         err instanceof DOMException && err.name === "AbortError"
           ? words().voice.timeout
@@ -746,22 +802,22 @@ export class GlobalVoiceSession {
             ? err.message
             : String(err);
       this.recordFailedTranscription(
-        currentTarget,
-        destination,
+        job,
         blob,
         mimeType,
         filename,
         durationMs,
         msg,
-        finalForceSend,
         passiveAutoSend,
         customTranscribeFn,
       );
+    } finally {
+      this.finishJob(job);
     }
   }
 
   public async stopAndTranscribe(options?: StopAndTranscribeOptions): Promise<void> {
-    if (this.snapshot.state !== "recording") {
+    if (this.snapshot.state !== "recording" || this.stoppingGeneration === this.recordingGeneration) {
       return;
     }
 
@@ -779,8 +835,21 @@ export class GlobalVoiceSession {
       this.behavior.autoSend &&
       !(settings.aiPassEnabled && (settings.aiPassTrigger === "manual" || settings.aiPassMode === "intent"));
 
-    this.forceSendPending = explicitForceSend;
-    this.updateSnapshot({ state: "transcribing", sendingPending: explicitForceSend });
+    const scopeKey = voiceScopeKey(currentTarget);
+    const composerKey = destination?.key ?? null;
+    const job: TranscriptionJob = {
+      id: this.nextJobId++,
+      target: currentTarget,
+      scopeKey,
+      composerKey,
+      destination,
+      abort: new AbortController(),
+      sendPending: explicitForceSend,
+      cancelled: false,
+    };
+    this.jobs.push(job);
+    this.stoppingGeneration = generation;
+    this.publishJobs();
 
     await new Promise<void>((resolve) => {
       if (!recorder || recorder.state === "inactive") {
@@ -804,45 +873,33 @@ export class GlobalVoiceSession {
       }
     });
 
-    if (generation !== this.recordingGeneration) return;
+    if (this.stoppingGeneration === generation) this.stoppingGeneration = null;
+    if (generation !== this.recordingGeneration) {
+      // The recording was cancelled while the recorder was stopping.
+      this.finishJob(job);
+      return;
+    }
     this.cleanupAudio();
-    const transcriptionGeneration = this.recordingGeneration;
+    const mimeType = this.mimeType;
+    const chunks = this.recordedChunks;
+    this.recordedChunks = [];
+    // The microphone is free now: a new recording can start while this one is transcribed.
+    this.updateSnapshot({ state: "idle", target: null });
 
-    if (duration < 500 || this.recordedChunks.length === 0) {
-      this.forceSendPending = false;
-      this.updateSnapshot({ state: "idle", target: null, sendingPending: false });
+    if (duration < 500 || chunks.length === 0) {
+      this.finishJob(job);
       this.notifyError(words().voice.tooShort);
       return;
     }
 
-    const blob = new Blob(this.recordedChunks, { type: this.mimeType });
-    this.recordedChunks = [];
-    const ext = this.mimeType.includes("mp4")
+    const blob = new Blob(chunks, { type: mimeType });
+    const ext = mimeType.includes("mp4")
       ? "m4a"
-      : this.mimeType.includes("ogg")
+      : mimeType.includes("ogg")
         ? "ogg"
         : "webm";
 
-    await this.runTranscription(
-      transcriptionGeneration,
-      currentTarget,
-      destination,
-      blob,
-      this.mimeType,
-      `recording.${ext}`,
-      duration,
-      explicitForceSend,
-      passiveAutoSend,
-      customTranscribeFn,
-    );
-  }
-
-  private notifyConfirmation(message: string) {
-    if (getDictationSettings().showDictationConfirmation) toast.success(message);
-  }
-
-  private notifyError(message: string) {
-    if (getDictationSettings().showDictationErrors) toast.error(message);
+    await this.runTranscription(job, blob, mimeType, `recording.${ext}`, duration, passiveAutoSend, customTranscribeFn);
   }
 
   private persistDraftText(target: VoiceTarget, nextText: string) {
@@ -909,16 +966,29 @@ export class GlobalVoiceSession {
       const offset = currentComposerRoute() === destination.route
         ? resolveComposerInsertOffset(destination.composer.draft.text.length) : null;
       const delivered = await deliverToComposer(destination, text, rawText,
-        { offset, autoSend, track: manualEditingEnabled(), isCurrent, canAutoSend: () => {
+        { offset, autoSend, force: forceSend, track: !forceSend && manualEditingEnabled(), isCurrent, canAutoSend: () => {
           if (forceSend) return true;
           const settings = getDictationSettings();
           return settings.ready && this.behavior.autoSend && !(settings.aiPassEnabled &&
             (settings.aiPassTrigger === "manual" || settings.aiPassMode === "intent"));
         } });
-      if (isCurrent()) {
-        if (delivered) this.notifyConfirmation(words().voice.pasted);
-        else this.notifyError(words().voice.destinationChanged);
+      if (!isCurrent()) return;
+      if (!delivered) {
+        this.notifyError(words().voice.destinationChanged);
+        return;
       }
+      const onScreen = manualImprovement.getComposers().includes(destination.composer)
+        && currentComposerRoute() === destination.route;
+      if (onScreen) {
+        this.notifyConfirmation(words().voice.pasted);
+        return;
+      }
+      const name = target.threadTitle || (target.kind === "new-thread" ? words().voice.newChat : words().voice.chat);
+      if (forceSend && destination.composer.draft.text.includes(text)) {
+        await this.sendInBackground(destination, name);
+        return;
+      }
+      this.notifyConfirmation(words().voice.movedToChat(name));
       return;
     }
     if (target.kind === "new-thread" && target.originPath && currentComposerRoute() !== target.originPath) {
@@ -960,34 +1030,9 @@ export class GlobalVoiceSession {
     if (!isCurrentlyInTarget) {
       this.persistDraftInsert(target, text, offset);
 
+      // The text waits in that chat's draft; the user stays where they are.
       const targetName = target.threadTitle || words().voice.originChat;
       this.notifyConfirmation(words().voice.movedToChat(targetName));
-
-      if (target.originPath) {
-        window.history.pushState(null, "", target.originPath);
-        window.dispatchEvent(new PopStateEvent("popstate"));
-      } else if (target.kind === "thread" && target.threadId) {
-        if (this.navigateFn) {
-          this.navigateFn(target.threadId);
-        } else {
-          window.location.href = `/threads/${target.threadId}`;
-        }
-      } else if (target.kind === "new-thread") {
-        if (this.navigateFn) {
-          this.navigateFn();
-        } else {
-          window.location.href = `/`;
-        }
-      }
-
-      setTimeout(() => {
-        if (!isCurrent() || !isInTarget()) return;
-        const nextEditor = findComposerEditor();
-        if (!nextEditor) return;
-        const currentContent = getComposerPlainText(nextEditor);
-        if (currentContent.includes(text)) return;
-        insertTranscriptAtCaret(nextEditor, text, resolveComposerInsertOffset(currentContent.length));
-      }, 350);
     } else {
       if (editor) {
         const inserted = insertTranscriptAtCaret(editor, text, offset ?? liveText.length);
@@ -1023,14 +1068,7 @@ export class GlobalVoiceSession {
     const planned = insertIntoDraftText(before, text, offset ?? before.length);
     this.persistDraftInsert(target, text, offset);
     this.rememberManualTranscript(target, text, rawText, planned.text, planned.offset, planned.piece);
-    if (!onTarget()) {
-      if (target.originPath) {
-        window.history.pushState(null, "", target.originPath);
-        window.dispatchEvent(new PopStateEvent("popstate"));
-      } else if (this.navigateFn) this.navigateFn(target.threadId);
-      else window.location.href = target.threadId ? `/threads/${target.threadId}` : "/";
-    }
-    // The composer observer adopts only this exact persisted draft on mount;
+    // No navigation: the text waits in that chat's draft. The composer observer adopts only this exact persisted draft on mount;
     // no delayed insertion into whichever editor happens to be visible.
     this.notifyConfirmation(words().voice.pasted);
   }
@@ -1041,14 +1079,70 @@ export class GlobalVoiceSession {
     manualImprovement.remember(scope, draft, from, from + text.trim().length, rawText);
   }
 
-  public cancelRecording() {
-    this.finalAbort?.abort();
-    this.finalAbort = null;
-    this.forceSendPending = false;
+  /**
+   * Enter was pressed for a chat that is no longer on screen. `submit()` needs the
+   * composer on screen, so the same request Enter makes there goes through the thread
+   * API: the whole draft with mentions and attachments, and the pickers' values.
+   */
+  private async sendInBackground(destination: ComposerDestination, name: string) {
+    const { composer } = destination;
+    const draft = composer.draft;
+    let selection = composer.selection;
+    if (!selection) {
+      try {
+        selection = JSON.parse(destination.selection);
+      } catch {}
+    }
+    const api = this.threadSender;
+    const send = composer.scope.kind === "thread"
+      ? backgroundSendRequest(composer.scope.threadId, draft, selection)
+      : null;
+    const spawn = composer.scope.kind === "new-thread" ? backgroundSpawnRequest(draft, selection) : null;
+    if (!api || (!send && !spawn)) {
+      this.notifyError(words().voice.backgroundSendSkipped(name));
+      return;
+    }
+    try {
+      if (send) await api.send(send);
+      else await api.spawn(spawn!);
+    } catch (err) {
+      this.notifyError(words().voice.backgroundSendFailed(name, err instanceof Error ? err.message : String(err)));
+      return;
+    }
+    // Clear the draft as a sent one is cleared, unless it changed while the request ran.
+    composer.replace((current) => current === draft || draftSignature(current) === draftSignature(draft)
+      ? { text: "", mentions: [], attachments: [] } : current);
+    manualImprovement.clear(composer.key);
+    this.notifyConfirmation(words().voice.sentTo(name));
+  }
+
+  /** Stop the microphone and drop this recording; transcriptions already running continue. */
+  public cancelActiveRecording() {
     this.cleanupAudio();
     this.recordedChunks = [];
-    this.failedJobs = [];
-    this.updateSnapshot({ state: "idle", target: null, error: null, sendingPending: false, failedJobs: [] });
+    this.updateSnapshot({ state: "idle", target: null, error: null });
+  }
+
+  /** Drop the transcriptions for one place, or all of them. */
+  public cancelTranscriptions(place?: VoicePlace) {
+    const cancelled = this.jobs.filter((job) => !place || jobMatches(job, place));
+    if (!cancelled.length) return;
+    for (const job of cancelled) {
+      job.cancelled = true;
+      job.abort.abort();
+    }
+    this.jobs = this.jobs.filter((job) => !job.cancelled);
+    this.publishJobs();
+  }
+
+  /** Full reset: the recording, every active transcription, and failed recovery items. */
+  public cancelRecording() {
+    this.cancelActiveRecording();
+    this.cancelTranscriptions();
+    if (this.failedJobs.length) {
+      this.failedJobs = [];
+      this.publishFailedJobs();
+    }
   }
 
   public setBehavior(behavior: DictationBehavior) {

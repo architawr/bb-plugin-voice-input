@@ -86,6 +86,8 @@ export const voiceConfigSchema = z
       .strict(),
     saveRecordings: z.boolean(),
     keepDays: z.number().int().min(0),
+    /** Сколько распознаваний идёт одновременно; у локального движка — столько демонов с моделью. */
+    maxParallelTranscriptions: z.number().int().min(1).max(8).default(4),
   })
   .strict();
 

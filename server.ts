@@ -282,6 +282,7 @@ export default async function plugin(bb: BbPluginApi) {
       },
       saveRecordings: values.saveRecordings,
       keepDays: values.keepDays,
+      maxParallelTranscriptions: values.maxParallelTranscriptions,
     };
   }
 

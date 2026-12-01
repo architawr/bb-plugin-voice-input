@@ -67,6 +67,8 @@ export type Dictionary = {
     spaceHoldDelayMs: (ms: number) => string;
     spaceEnterSend: string;
     spaceEnterSendHint: string;
+    parallelTranscriptions: string;
+    parallelTranscriptionsHint: string;
     autoSend: string;
     autoSendHint: string;
     showDictationConfirmation: string;
@@ -197,6 +199,10 @@ export type Dictionary = {
     errorDismiss: string;
     errorWillSend: string;
     failedInChat: (name: string, reason: string) => string;
+    tooManyTranscriptions: (count: number) => string;
+    sentTo: (name: string) => string;
+    backgroundSendSkipped: (name: string) => string;
+    backgroundSendFailed: (name: string, reason: string) => string;
     badgeLabel: (title: string) => string;
     badgeTitle: (title: string) => string;
   };

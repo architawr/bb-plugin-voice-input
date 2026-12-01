@@ -10,8 +10,8 @@ import {
 import { useComposer } from "@get-bb/plugin-sdk/app";
 import { Button } from "../../components/ui/button";
 import {
-  failedItemMatches,
   globalVoiceSession,
+  jobMatches,
   type FailedTranscriptionView,
 } from "./global-voice-session.ts";
 import { improvementScope } from "./manual-improvement.ts";
@@ -140,10 +140,10 @@ export function VoiceErrorBanner() {
   useSyncExternalStore(subscribeFrontendLanguage, frontendLanguage);
 
   const place = { composerKey: composer.key, scopeKey: improvementScope(composer.scope) };
-  const failed = snapshot.failedJobs.filter((item) => failedItemMatches(item, place));
+  const failed = snapshot.failedJobs.filter((item) => jobMatches(item, place));
   if (failed.length === 0) return null;
 
-  const busy = snapshot.state === "recording" || snapshot.state === "transcribing";
+  const busy = snapshot.jobs.some((job) => jobMatches(job, place));
   const compact = composer.layout === "compact";
 
   return (

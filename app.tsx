@@ -540,7 +540,8 @@ function VoiceInputSettings() {
         "holdSpace" in patch ||
         "holdSpaceAnywhere" in patch ||
         "spaceHoldDelayMs" in patch ||
-        "spaceEnterSend" in patch
+        "spaceEnterSend" in patch ||
+        "maxParallelTranscriptions" in patch
       ) {
         publishDictationBehavior(dictationBehaviorFromSettings({ ...(state?.settings ?? {}), ...patch }));
       }
@@ -820,6 +821,13 @@ function VoiceInputSettings() {
               />
             </div>
           )}
+          <Row label={t.dictation.parallelTranscriptions} hint={t.dictation.parallelTranscriptionsHint}>
+            <Select
+              value={String(values.maxParallelTranscriptions ?? 4)}
+              options={["1", "2", "3", "4", "6", "8"].map((count) => ({ value: count, label: count }))}
+              onChange={(next) => void save({ maxParallelTranscriptions: Number(next) })}
+            />
+          </Row>
           <Toggle
             label={t.dictation.autoSend}
             hint={t.dictation.autoSendHint}

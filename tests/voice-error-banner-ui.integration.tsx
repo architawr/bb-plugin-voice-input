@@ -23,7 +23,7 @@ test("VoiceErrorBanner shows failed recording details and wires Retry, Download,
   const session = globalVoiceSession as unknown as { updateSnapshot(patch: object): void };
   t.after(() => {
     cleanup();
-    session.updateSnapshot({ state: "idle", target: null, sendingPending: false, failedJobs: [] });
+    session.updateSnapshot({ state: "idle", target: null, jobs: [], failedJobs: [] });
   });
 
   let retriedId: number | null = null;

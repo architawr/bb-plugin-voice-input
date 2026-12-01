@@ -11,6 +11,8 @@ import { EMBEDDED_ASSETS } from "./embedded-assets.generated.js";
 
 const DAEMON_START_TIMEOUT_MS = 20_000;
 const PING_TIMEOUT_MS = 2_000;
+/** Верхняя граница слотов: столько демонов на движок может быть запущено. */
+const MAX_DAEMON_SLOTS = 8;
 
 export type DaemonRequest =
   | { op: "ping" }
@@ -44,9 +46,10 @@ export async function callDaemon(
   engine: EngineId,
   request: DaemonRequest,
   timeoutMs: number,
+  slot = 0,
 ): Promise<DaemonResponse> {
   return await new Promise<DaemonResponse>((resolve, reject) => {
-    const connection = createConnection(paths.socketPath(engine));
+    const connection = createConnection(paths.socketPath(engine, slot));
     let buffer = "";
     const timer = setTimeout(() => {
       connection.destroy();
@@ -88,12 +91,12 @@ export async function callDaemon(
  * но отвечает на ping лишь после прогона. Такой демон занят, а не мёртв —
  * удалить его сокет значило бы поднять вторую копию модели.
  */
-async function isAlive(paths: HostPaths, engine: EngineId): Promise<boolean> {
-  if (!existsSync(paths.socketPath(engine))) {
+async function isAlive(paths: HostPaths, engine: EngineId, slot = 0): Promise<boolean> {
+  if (!existsSync(paths.socketPath(engine, slot))) {
     return false;
   }
   return await new Promise<boolean>((resolve) => {
-    const connection = createConnection(paths.socketPath(engine));
+    const connection = createConnection(paths.socketPath(engine, slot));
     let connected = false;
     let buffer = "";
     const done = (alive: boolean) => {
@@ -124,11 +127,12 @@ export async function ensureDaemon(
   engine: EngineId,
   idleTimeoutSeconds: number,
   language = "en",
+  slot = 0,
 ): Promise<void> {
-  if (await isAlive(paths, engine)) {
+  if (await isAlive(paths, engine, slot)) {
     return;
   }
-  await rm(paths.socketPath(engine), { force: true });
+  await rm(paths.socketPath(engine, slot), { force: true });
   await materializePython(paths);
 
   const python = paths.venvPython(engine);
@@ -139,7 +143,7 @@ export async function ensureDaemon(
   }
 
   const logFile = await open(paths.daemonLog(engine), "a");
-  const child = spawn(python, [`${paths.pythonDir}/voiced.py`, paths.socketPath(engine)], {
+  const child = spawn(python, [`${paths.pythonDir}/voiced.py`, paths.socketPath(engine, slot)], {
     detached: true,
     stdio: ["ignore", logFile.fd, logFile.fd],
     env: {
@@ -154,7 +158,7 @@ export async function ensureDaemon(
 
   const deadline = Date.now() + DAEMON_START_TIMEOUT_MS;
   while (Date.now() < deadline) {
-    if (await isAlive(paths, engine)) {
+    if (await isAlive(paths, engine, slot)) {
       return;
     }
     await delay(250);
@@ -164,14 +168,54 @@ export async function ensureDaemon(
   );
 }
 
+/** Остановить все демоны движка: основной и запущенные для параллельных распознаваний. */
 export async function stopDaemon(paths: HostPaths, engine: EngineId): Promise<void> {
-  if (!existsSync(paths.socketPath(engine))) {
-    return;
+  for (let slot = 0; slot < MAX_DAEMON_SLOTS; slot += 1) {
+    if (!existsSync(paths.socketPath(engine, slot))) {
+      continue;
+    }
+    try {
+      await callDaemon(paths, engine, { op: "shutdown" }, PING_TIMEOUT_MS, slot);
+    } catch {
+      // Демон мог уже выйти сам по простою.
+    }
   }
+}
+
+const busySlots = new Map<EngineId, Set<number>>();
+const slotWaiters = new Map<EngineId, Array<() => void>>();
+
+/**
+ * Выполнить распознавание в свободном демоне. Каждый демон держит свою копию
+ * модели и считает по одному прогону, поэтому одновременные распознавания идут
+ * в разных демонах: занятые — свободный слот с наименьшим номером, при нехватке
+ * поднимается следующий, пока их не станет `limit`. Дальше ждём освобождения.
+ */
+export async function withDaemonSlot<T>(engine: EngineId, limit: number, run: (slot: number) => Promise<T>): Promise<T> {
+  const busy = busySlots.get(engine) ?? new Set<number>();
+  busySlots.set(engine, busy);
+  const max = Math.max(1, Math.min(MAX_DAEMON_SLOTS, limit));
+  let slot = -1;
+  for (;;) {
+    for (let candidate = 0; candidate < max; candidate += 1) {
+      if (!busy.has(candidate)) {
+        slot = candidate;
+        break;
+      }
+    }
+    if (slot >= 0) break;
+    await new Promise<void>((resolve) => {
+      const waiters = slotWaiters.get(engine) ?? [];
+      waiters.push(resolve);
+      slotWaiters.set(engine, waiters);
+    });
+  }
+  busy.add(slot);
   try {
-    await callDaemon(paths, engine, { op: "shutdown" }, PING_TIMEOUT_MS);
-  } catch {
-    // Демон мог уже выйти сам по простою.
+    return await run(slot);
+  } finally {
+    busy.delete(slot);
+    slotWaiters.get(engine)?.shift()?.();
   }
 }
 
