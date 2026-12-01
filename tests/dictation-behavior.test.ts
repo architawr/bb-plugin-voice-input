@@ -82,6 +82,7 @@ test("behavior is read from plugin settings", () => {
       spaceHoldDelayMs: 250,
       spaceEnterSend: false,
       sendOnEnterDuringTranscription: true,
+      maxParallelTranscriptions: 2,
     }),
     {
       autoSend: true,
@@ -91,8 +92,11 @@ test("behavior is read from plugin settings", () => {
       spaceHoldDelayMs: 250,
       spaceEnterSend: false,
       sendOnEnterDuringTranscription: true,
+      maxParallelTranscriptions: 2,
     },
   );
+  assert.equal(dictationBehaviorFromSettings({ maxParallelTranscriptions: 99 }).maxParallelTranscriptions, 8);
+  assert.equal(dictationBehaviorFromSettings({ maxParallelTranscriptions: 0 }).maxParallelTranscriptions, 4);
   assert.equal(dictationBehaviorFromSettings({ silenceStopSeconds: 99 }).silenceStopSeconds, 10);
   assert.equal(dictationBehaviorFromSettings({ silenceStopSeconds: "x" }).silenceStopSeconds, 0);
   assert.equal(dictationBehaviorFromSettings({ spaceHoldDelayMs: 5000 }).spaceHoldDelayMs, 1000);
@@ -107,6 +111,7 @@ test("new settings default to off and accept valid patches", () => {
   assert.equal(DEFAULT_SETTINGS.spaceHoldDelayMs, 300);
   assert.equal(DEFAULT_SETTINGS.spaceEnterSend, true);
   assert.equal(DEFAULT_SETTINGS.sendOnEnterDuringTranscription, false);
+  assert.equal(DEFAULT_SETTINGS.maxParallelTranscriptions, 4);
   assert.equal(DEFAULT_SETTINGS.aiPassThreadContext, false);
   assert.equal(DEFAULT_SETTINGS.aiPassContextMessages, 6);
   assert.equal(DEFAULT_SETTINGS.aiPassContextDraft, true);

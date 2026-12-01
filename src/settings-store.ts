@@ -77,6 +77,7 @@ export const storedSettingsSchema = z
     spaceHoldDelayMs: z.number().int().min(150).max(1000),
     spaceEnterSend: z.boolean(),
     sendOnEnterDuringTranscription: z.boolean(),
+    maxParallelTranscriptions: z.number().int().min(1).max(8),
     autoSend: z.boolean(),
     silenceStopSeconds: z.number().min(0).max(10),
   })
@@ -137,6 +138,7 @@ export const DEFAULT_SETTINGS: StoredSettings = {
     spaceHoldDelayMs: 300,
     spaceEnterSend: true,
     sendOnEnterDuringTranscription: false,
+    maxParallelTranscriptions: 4,
     autoSend: false,
     silenceStopSeconds: 0,
   };

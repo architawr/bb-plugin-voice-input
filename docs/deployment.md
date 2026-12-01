@@ -95,7 +95,7 @@ npm run build
 | Local engine setup says ffmpeg is missing | Install `ffmpeg` on the recognition host, then repeat setup. | `src/setup.ts:89-96` |
 | Cloud engine reports `needs-key` | Add a manual key, link an Env Catalog entry, or set the configured environment variable on the recognition host. | `src/setup.ts:129-153`, `host.ts:293-321` |
 | Model download has no percentage | GigaAM reports unknown byte totals; Whisper progress can also lack a repository total. | `python/download.py:105-123`, `python/download.py:94-103` |
-| Recognition timeout | The plugin host RPC timeout is 10 minutes for transcription; the browser fallback request has a 60-second abort. | `server.ts:31-37`, `src/frontend/global-voice-session.ts:390-410` |
+| Recognition timeout | The plugin host RPC timeout is 10 minutes for transcription; the browser fallback request has a 10-minute abort. | `server.ts:31-37`, `src/frontend/global-voice-session.ts:390-410` |
 
 <!-- lane-pilot:backlinks -->
 ## Referenced by

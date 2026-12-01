@@ -263,3 +263,13 @@ test("spaceEnterSend=false finishes recording into draft instead of forcing send
   h.key("keyup", "Enter");
   assert.deepEqual(h.events, ["start", "stop:draft"]);
 });
+
+test("holding Space in a chat whose previous recording is still transcribing does not start a new one", async (t) => {
+  const h = setupDom(t, { holdDelayMs: 25 });
+  h.setState("transcribing");
+  const down = h.key("keydown", " ");
+  assert.equal(down.defaultPrevented, false);
+  await new Promise((r) => setTimeout(r, 45));
+  h.key("keyup", " ");
+  assert.deepEqual(h.events, []);
+});

@@ -75,7 +75,7 @@ The UI is the plugin settings app registered from `package.json`; BB invokes the
 
 ### Browser recording to BB draft
 
-1. `src/frontend/voice-interceptor.ts` identifies a composer microphone or configured hotkey and starts the singleton session (`src/frontend/voice-interceptor.ts:234-249`, `src/frontend/voice-interceptor.ts:304-315`).
+1. `src/frontend/voice-interceptor.ts` identifies a composer microphone or configured hotkey and starts a recording in the page-scoped session; several transcriptions can run at once, one per stopped recording (`src/frontend/voice-interceptor.ts:234-249`, `src/frontend/voice-interceptor.ts:304-315`).
 2. `src/frontend/global-voice-session.ts` requests microphone permission, records chunks, then encodes the completed blob as base64 (`src/frontend/global-voice-session.ts:212-260`, `src/frontend/global-voice-session.ts:338-418`).
 3. The session calls the configured transcribe function or the plugin RPC route; the server forwards audio to `transcribeDirect` on the selected host (`src/frontend/global-voice-session.ts:390-418`, `server.ts:514-531`).
 4. The host transcribes and returns text; the browser inserts it at the live or remembered caret and updates the BB draft in localStorage (`host.ts:554-566`, `src/frontend/global-voice-session.ts:511-565`).
@@ -91,7 +91,7 @@ The UI is the plugin settings app registered from `package.json`; BB invokes the
 
 - API-key values are removed from server-pushed config and resolved from the host secret file or host environment (`server.ts:194-230`, `host.ts:127-140`).
 - Only the selected local engine daemon remains active after config changes; changing engine or Whisper model stops stale local daemons (`host.ts:465-481`).
-- One local Python daemon serializes inference behind a lock because the loaded models are not treated as safe for parallel runs (`python/voiced.py:59-71`).
+- Each local Python daemon runs one inference at a time behind a lock, because the loaded models are not treated as safe for parallel runs (`python/voiced.py`). Parallel transcriptions go to separate daemons (slots) with their own model copy, up to `maxParallelTranscriptions`; slot 0 keeps the original socket path (`withDaemonSlot` in `src/daemon.ts`, `HostPaths.socketPath`).
 - The voice service accepts transcription while text completion returns a request failure (`host.ts:546-557`).
 - Settings patches are validated against known keys and their field schemas before storage (`src/settings-store.ts:133-143`, `server.ts:474-493`).
 
@@ -103,7 +103,7 @@ Server-side plugin settings live in BB key-value storage; host configuration, se
 
 ### Errors and timeouts
 
-The UI maps RPC failures to toasts and refreshes settings after failed saves (`app.tsx:482-501`). Server host calls set operation-specific timeouts for engine setup, model download, and transcription (`server.ts:31-37`, `server.ts:450-503`). The browser's fallback RPC call aborts after 60 seconds (`src/frontend/global-voice-session.ts:390-410`).
+The UI maps RPC failures to toasts and refreshes settings after failed saves (`app.tsx:482-501`). Server host calls set operation-specific timeouts for engine setup, model download, and transcription (`server.ts:31-37`, `server.ts:450-503`). The browser's fallback RPC call aborts after 10 minutes (`src/frontend/global-voice-session.ts:390-410`).
 
 ### Compatibility
 

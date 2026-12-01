@@ -26,11 +26,12 @@ export interface SpaceDictationHost {
   holdSpaceAnywhere?: () => boolean;
   spaceEnterSend?: () => boolean;
   sendOnEnterDuringTranscription: () => boolean;
-  getSessionState: () => "idle" | "recording" | "transcribing" | "error";
+  /** The state for this composer (the focused one when omitted): its chat may be transcribing while another is not. */
+  getSessionState: (root?: HTMLElement | null) => "idle" | "recording" | "transcribing" | "error";
   startRecording: (root: HTMLElement) => Promise<boolean>;
   stopRecording: (options?: { forceSend?: boolean }) => Promise<void> | void;
-  requestSendAfterTranscription: () => boolean;
-  cancelRecording: () => void;
+  requestSendAfterTranscription: (root?: HTMLElement | null) => boolean;
+  cancelRecording: (root?: HTMLElement | null) => void;
   insertSpace: (root: HTMLElement) => void;
   focusComposer: (root: HTMLElement) => void;
   holdDelayMs?: number | (() => number);
@@ -148,9 +149,10 @@ export function mountSpaceAndEnterDictation(host: SpaceDictationHost): SpaceDict
     }
     if (hold.starting || !hold.started || !hold.released) return;
     const finish = hold.finish;
+    const holdRoot = hold.root;
     hold = null;
     if (finish === "cancel") {
-      host.cancelRecording();
+      host.cancelRecording(holdRoot);
     } else {
       void host.stopRecording({ forceSend: finish === "send" });
     }
@@ -177,14 +179,14 @@ export function mountSpaceAndEnterDictation(host: SpaceDictationHost): SpaceDict
       refocusRoot = null;
       return;
     }
-    const state = host.getSessionState();
+    const state = host.getSessionState(root);
     if (hold?.root === root || state === "recording" || state === "transcribing") return;
     if (isTextEntryElement(doc.activeElement)) {
       refocusRoot = null;
       return;
     }
     setTimeout(() => {
-      const latestState = host.getSessionState();
+      const latestState = host.getSessionState(root);
       if (
         refocusRoot !== root ||
         !root.isConnected ||
@@ -310,7 +312,7 @@ export function mountSpaceAndEnterDictation(host: SpaceDictationHost): SpaceDict
       holdTimer = setTimeout(() => {
         holdTimer = undefined;
         if (hold !== currentHold) return;
-        if (!isElementVisible(root!, win) || blockedByOverlay() || host.getSessionState() !== "idle") {
+        if (!isElementVisible(root!, win) || blockedByOverlay() || host.getSessionState(root) !== "idle") {
           flushTap("rollover");
           return;
         }
@@ -337,23 +339,24 @@ export function mountSpaceAndEnterDictation(host: SpaceDictationHost): SpaceDict
     }
 
     if (event.key !== "Enter" && event.key !== "Escape") return;
-    if (sessionState !== "recording" && sessionState !== "transcribing") return;
 
     const root = resolveActiveRoot(event);
     if (!root) return;
+    const rootState = host.getSessionState(root);
+    if (rootState !== "recording" && rootState !== "transcribing") return;
 
     if (event.key === "Escape") {
       consume(event);
       if (!event.repeat) {
         refocusRoot = root;
-        host.cancelRecording();
+        host.cancelRecording(root);
         settleRefocus();
       }
       return;
     }
 
     // Enter во время активной записи или распознавания
-    if (sessionState === "recording") {
+    if (rootState === "recording") {
       consume(event);
       swallowedEnter = true;
       if (!event.repeat) {
@@ -363,12 +366,12 @@ export function mountSpaceAndEnterDictation(host: SpaceDictationHost): SpaceDict
       return;
     }
 
-    if (sessionState === "transcribing") {
+    if (rootState === "transcribing") {
       // Всегда блокируем отправку неготового черновика, пока идёт распознавание.
       consume(event);
       swallowedEnter = true;
       if (!event.repeat && host.sendOnEnterDuringTranscription()) {
-        host.requestSendAfterTranscription();
+        host.requestSendAfterTranscription(root);
       }
     }
   };

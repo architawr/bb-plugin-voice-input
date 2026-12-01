@@ -46,7 +46,7 @@ TL;DR: The sharp edges are differences between browser and host timeouts, settin
 
 ### Browser fallback can time out before host transcription
 
-**Problem:** The fallback browser fetch aborts at 60 seconds, while server-to-host transcription is configured for 10 minutes (`src/frontend/global-voice-session.ts:390-410`, `server.ts:31-37`).
+**Problem:** The fallback browser fetch and server-to-host transcription both stop after 10 minutes, but the browser timer starts first; a queued local-engine job can still hit it (`src/frontend/global-voice-session.ts:390-410`, `server.ts:31-37`).
 
 **Risk:** The browser can show a timeout while a longer host operation is still within its own timeout budget (`src/frontend/global-voice-session.ts:444-452`, `server.ts:514-531`).
 

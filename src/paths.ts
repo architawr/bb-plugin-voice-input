@@ -12,8 +12,10 @@ export function hostPaths(dataDir: string) {
     secretsFile: join(dataDir, "secrets.json"),
     pythonDir: join(dataDir, "python"),
     recordingsDir: join(dataDir, "recordings"),
-    // Движки живут в разных окружениях, поэтому демон у каждого свой.
-    socketPath: (engine: EngineId) => join(dataDir, `voiced-${engine}.sock`),
+    // Движки живут в разных окружениях, поэтому демон у каждого свой. Параллельные
+    // распознавания идут в отдельных демонах (слотах) со своей копией модели;
+    // слот 0 — прежний путь, чтобы уже запущенный демон остался в деле.
+    socketPath: (engine: EngineId, slot = 0) => join(dataDir, slot === 0 ? `voiced-${engine}.sock` : `voiced-${engine}-${slot}.sock`),
     daemonLog: (engine: EngineId) => join(dataDir, `voiced-${engine}.log`),
     historyFile: join(dataDir, "history.jsonl"),
     venvDir: (engine: EngineId) => join(dataDir, `venv-${engine}`),

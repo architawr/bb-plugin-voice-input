@@ -21,7 +21,7 @@ import {
 import { hostPaths, type HostPaths } from "./src/paths.js";
 import { readSecrets, writeSecret } from "./src/secret-store.js";
 import { resolveAiPassKey, resolveProviderKey } from "./src/key-resolution.js";
-import { callDaemon, ensureDaemon, materializePython, stopDaemon } from "./src/daemon.js";
+import { callDaemon, ensureDaemon, materializePython, stopDaemon, withDaemonSlot } from "./src/daemon.js";
 import { engineReady, findFfmpeg, findPython, setupEngine } from "./src/setup.js";
 import {
   cloudKey,
@@ -62,6 +62,7 @@ const DEFAULT_CONFIG: VoiceConfig = {
   aiPass: { enabled: false, trigger: "automatic", mode: "terms", threadContext: false, contextMessages: 6, contextDraft: true, prompt: "", baseUrl: "https://api.openai.com/v1", model: "", apiKey: "", keyEnv: "" },
   saveRecordings: true,
   keepDays: 14,
+  maxParallelTranscriptions: 4,
 };
 
 /**
@@ -251,20 +252,24 @@ async function runTranscription(
       },
     );
   } else {
-    await ensureDaemon(paths, config.engine, DAEMON_IDLE_SECONDS, config.uiLanguage);
-    const response = await callDaemon(
-      paths,
-      config.engine,
-      {
-        op: "transcribe",
-        engine: config.engine,
-        model: config.whisperModel,
-        language: config.language,
-        audioPath: args.audioPath,
-        prompt: hint,
-      },
-      args.timeoutMs,
-    );
+    const engine = config.engine;
+    const response = await withDaemonSlot(engine, config.maxParallelTranscriptions, async (slot) => {
+      await ensureDaemon(paths, engine, DAEMON_IDLE_SECONDS, config.uiLanguage, slot);
+      return await callDaemon(
+        paths,
+        engine,
+        {
+          op: "transcribe",
+          engine,
+          model: config.whisperModel,
+          language: config.language,
+          audioPath: args.audioPath,
+          prompt: hint,
+        },
+        args.timeoutMs,
+        slot,
+      );
+    });
     if (!response.ok) {
       throw new Error(response.message);
     }

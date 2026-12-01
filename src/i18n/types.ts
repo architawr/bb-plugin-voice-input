@@ -67,6 +67,8 @@ export type Dictionary = {
     spaceEnterSendHint: string;
     enterDuringTranscription: string;
     enterDuringTranscriptionHint: string;
+    parallelTranscriptions: string;
+    parallelTranscriptionsHint: string;
     autoSend: string;
     autoSendHint: string;
     silenceStop: string;
@@ -187,6 +189,10 @@ export type Dictionary = {
     finishRecording: string;
     transcribing: string;
     transcribingAndSending: string;
+    tooManyTranscriptions: (count: number) => string;
+    sentTo: (name: string) => string;
+    backgroundSendSkipped: (name: string) => string;
+    backgroundSendFailed: (name: string, reason: string) => string;
     badgeLabel: (title: string) => string;
     badgeTitle: (title: string) => string;
   };

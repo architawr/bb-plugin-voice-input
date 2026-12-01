@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useSyncExternalStore } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { MagicWand01Icon } from "@hugeicons/core-free-icons";
-import { useComposer, useRealtime, type PluginComposerApi } from "@get-bb/plugin-sdk/app";
+import { useComposer, useRealtime, useSdk, type PluginComposerApi } from "@get-bb/plugin-sdk/app";
 import { Button } from "../../components/ui/button";
 import { manualImprovement } from "./manual-improvement.ts";
+import { globalVoiceSession } from "./global-voice-session.ts";
 import { frontendLanguage, subscribeFrontendLanguage, words } from "./words.ts";
 import { getDictationSettings, isAiPassContextDraftEnabled, isAiPassThreadContextEnabled, loadDictationSettings, manualEditingEnabled, subscribeDictationSettings } from "./dictation-settings.ts";
 
@@ -48,6 +49,12 @@ function useImprovement() {
   const enabled = manualEditingEnabled();
   useSyncExternalStore(subscribeFrontendLanguage, frontendLanguage);
   useEffect(() => manualImprovement.register(composer), [composer, composer.key]);
+  // Enter pressed during a transcription sends the draft even after the user left that chat.
+  const sdk = useSdk();
+  useEffect(() => globalVoiceSession.setThreadSender({
+    send: async (request) => { await sdk.threads.send(request); },
+    spawn: async (request) => { await sdk.threads.spawn(request); },
+  }), [sdk]);
   useEffect(() => {
     manualImprovement.sync(composer);
   }, [composer, composer.key, composer.draft, version, enabled, settings.aiPassMode]);
